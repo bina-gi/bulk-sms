@@ -1,5 +1,7 @@
+import 'package:bulk_sms/core/native/debug_sms_test_screen.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_screen.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -54,9 +56,9 @@ class AppShell extends ConsumerWidget {
     return Scaffold(
       body: IndexedStack(
         index: activeTab.index,
-        children: const [
-          ContactsScreen(),
-          _TabPlaceholderScaffold(
+        children: [
+          const ContactsScreen(),
+          const _TabPlaceholderScaffold(
             icon: Icons.campaign_outlined,
             title: 'Campaigns',
             subtitle: 'Campaign history and delivery reports will appear here.',
@@ -65,6 +67,14 @@ class AppShell extends ConsumerWidget {
             icon: Icons.settings_outlined,
             title: 'Settings',
             subtitle: 'Sending preferences and permissions will appear here.',
+            actionLabel: kDebugMode ? 'Debug SMS Test' : null,
+            onAction: kDebugMode
+                ? (context) => Navigator.of(context).push<void>(
+                    MaterialPageRoute(
+                      builder: (_) => const DebugSmsTestScreen(),
+                    ),
+                  )
+                : null,
           ),
         ],
       ),
@@ -91,17 +101,27 @@ class _TabPlaceholderScaffold extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.subtitle,
+    this.actionLabel,
+    this.onAction,
   });
 
   final IconData icon;
   final String title;
   final String subtitle;
+  final String? actionLabel;
+  final ValueChanged<BuildContext>? onAction;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      body: EmptyStateView(icon: icon, title: title, subtitle: subtitle),
+      body: EmptyStateView(
+        icon: icon,
+        title: title,
+        subtitle: subtitle,
+        actionLabel: actionLabel,
+        onAction: onAction != null ? () => onAction!(context) : null,
+      ),
     );
   }
 }
