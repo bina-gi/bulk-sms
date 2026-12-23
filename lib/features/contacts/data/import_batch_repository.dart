@@ -35,6 +35,21 @@ class ImportBatchRepository {
     });
   }
 
+  /// Lists import batches that still have at least one active (non-archived) contact.
+  Future<List<ImportBatch>> getActiveBatches() {
+    return guardDbCall('list active import batches', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT DISTINCT ib.*
+        FROM import_batches ib
+        INNER JOIN contacts c ON c.import_batch_id = ib.id
+        WHERE c.deleted_at IS NULL
+        ORDER BY ib.created_at DESC, ib.id DESC
+        ''');
+      return rows.map(ImportBatch.fromMap).toList(growable: false);
+    });
+  }
+
   /// Lists all import batches ordered newest-first.
   Future<List<ImportBatch>> getAll() {
     return guardDbCall('list import batches', () async {
@@ -61,6 +76,36 @@ class ImportBatchRepository {
         where: 'id = ?',
         whereArgs: [id],
       );
+    });
+  }
+
+  /// Computes sent and successful (`sent` or `delivered`) counts keyed by batch ID.
+  Future<Map<int, DeliveryCounts>> getDeliveryCountsByBatch() {
+    return guardDbCall('compute delivery counts per batch', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT
+          c.import_batch_id AS batch_id,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sending', 'sent', 'delivered', 'failed') THEN 1
+            ELSE 0
+          END), 0) AS sent_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sent', 'delivered') THEN 1
+            ELSE 0
+          END), 0) AS successful_count
+        FROM contacts c
+        LEFT JOIN send_logs sl ON sl.contact_id = c.id
+        WHERE c.import_batch_id IS NOT NULL
+        GROUP BY c.import_batch_id
+        ''');
+      return {
+        for (final row in rows)
+          row['batch_id']! as int: DeliveryCounts(
+            sentCount: (row['sent_count'] as int?) ?? 0,
+            successfulCount: (row['successful_count'] as int?) ?? 0,
+          ),
+      };
     });
   }
 

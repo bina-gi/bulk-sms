@@ -1,4 +1,6 @@
 import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/core/errors/app_exception.dart';
+import 'package:bulk_sms/core/utils/phone_normalizer.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
 import 'package:sqflite/sqflite.dart';
@@ -117,9 +119,132 @@ class ContactRepository {
         'contacts',
         where: clauses.isEmpty ? null : clauses.join(' AND '),
         whereArgs: args.isEmpty ? null : args,
-        orderBy: 'name ASC, id ASC',
+        orderBy: 'name COLLATE NOCASE ASC, id ASC',
       );
       return rows.map(Contact.fromMap).toList(growable: false);
+    });
+  }
+
+  /// Returns sorted distinct non-empty `group_tag` values across active contacts.
+  Future<List<String>> getDistinctGroupTags() {
+    return guardDbCall('list distinct group tags', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT DISTINCT group_tag
+        FROM contacts
+        WHERE deleted_at IS NULL AND group_tag != ''
+        ORDER BY group_tag COLLATE NOCASE ASC
+        ''');
+      return rows
+          .map((row) => row['group_tag']! as String)
+          .toList(growable: false);
+    });
+  }
+
+  /// Adds a contact validated by [PhoneNormalizer], or restores an archived
+  /// contact if [rawPhone] matches a soft-deleted record.
+  Future<Contact> addOrRestore({
+    required String rawPhone,
+    String name = '',
+    String groupTag = '',
+    int? nowMs,
+  }) {
+    return guardDbCall('add or restore contact', () async {
+      final normalized = PhoneNormalizer.normalize(rawPhone);
+      if (!normalized.isValid) {
+        throw AppValidationException(
+          normalized.error!.message,
+          code: 'INVALID_PHONE',
+        );
+      }
+
+      final canonicalPhone = normalized.normalized!;
+      final trimmedName = name.trim();
+      final trimmedTag = groupTag.trim();
+      final timestamp = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+
+      final db = await _appDatabase.database;
+      final existing = await findByPhoneNumber(
+        canonicalPhone,
+        includeDeleted: true,
+      );
+      if (existing == null) {
+        final created = Contact(
+          name: trimmedName,
+          phoneNumber: canonicalPhone,
+          groupTag: trimmedTag,
+          createdAt: timestamp,
+        );
+        final id = await db.insert('contacts', created.toMap());
+        return created.copyWith(id: id);
+      }
+
+      if (!existing.isArchived) {
+        throw const AppValidationException(
+          'A contact with this phone number already exists.',
+          code: 'DUPLICATE_PHONE',
+        );
+      }
+
+      final restored = existing.copyWith(
+        name: trimmedName,
+        groupTag: trimmedTag,
+        clearDeletedAt: true,
+      );
+      await db.update(
+        'contacts',
+        restored.toMap(),
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+      return restored;
+    });
+  }
+
+  /// Validates and updates an existing active [contact].
+  Future<Contact> updateValidated({
+    required Contact existing,
+    required String rawPhone,
+    required String name,
+    required String groupTag,
+  }) {
+    return guardDbCall('validate and update contact', () async {
+      final normalized = PhoneNormalizer.normalize(rawPhone);
+      if (!normalized.isValid) {
+        throw AppValidationException(
+          normalized.error!.message,
+          code: 'INVALID_PHONE',
+        );
+      }
+
+      final canonicalPhone = normalized.normalized!;
+      final updated = existing.copyWith(
+        name: name.trim(),
+        phoneNumber: canonicalPhone,
+        groupTag: groupTag.trim(),
+      );
+
+      final conflict = await findByPhoneNumber(
+        canonicalPhone,
+        includeDeleted: true,
+      );
+      if (conflict != null && conflict.id != existing.id) {
+        throw AppValidationException(
+          conflict.isArchived
+              ? 'An archived contact already uses this phone number.'
+              : 'Another contact already uses this phone number.',
+          code: 'DUPLICATE_PHONE',
+        );
+      }
+
+      final db = await _appDatabase.database;
+      await db.update(
+        'contacts',
+        updated.toMap(),
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+      return updated;
     });
   }
 
@@ -238,6 +363,35 @@ class ContactRepository {
         );
       }
       await batch.commit(noResult: true);
+    });
+  }
+
+  /// Computes sent and successful (`sent` or `delivered`) counts for every
+  /// contact that has at least one `send_logs` row.
+  Future<Map<int, DeliveryCounts>> getDeliveryCountsByContact() {
+    return guardDbCall('compute delivery counts per contact', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT
+          contact_id,
+          COALESCE(SUM(CASE
+            WHEN status IN ('sending', 'sent', 'delivered', 'failed') THEN 1
+            ELSE 0
+          END), 0) AS sent_count,
+          COALESCE(SUM(CASE
+            WHEN status IN ('sent', 'delivered') THEN 1
+            ELSE 0
+          END), 0) AS successful_count
+        FROM send_logs
+        GROUP BY contact_id
+        ''');
+      return {
+        for (final row in rows)
+          row['contact_id']! as int: DeliveryCounts(
+            sentCount: (row['sent_count'] as int?) ?? 0,
+            successfulCount: (row['successful_count'] as int?) ?? 0,
+          ),
+      };
     });
   }
 

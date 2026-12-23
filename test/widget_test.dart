@@ -1,3 +1,5 @@
+import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
@@ -7,19 +9,49 @@ import 'package:bulk_sms/main.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
-  testWidgets('AppShell renders 3 tabs and switches placeholder views', (
+  sqfliteFfiInit();
+
+  late AppDatabase appDb;
+
+  setUp(() async {
+    appDb = AppDatabase(
+      databaseFactory: databaseFactoryFfi,
+      dbPath: inMemoryDatabasePath,
+    );
+    await appDb.database;
+  });
+
+  tearDown(() async {
+    await appDb.close();
+  });
+
+  testWidgets('AppShell renders 3 tabs and switches views', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const ProviderScope(child: BulkSmsApp()));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [appDatabaseProvider.overrideWithValue(appDb)],
+        child: const BulkSmsApp(),
+      ),
+    );
+    await tester.pump();
+    for (var i = 0; i < 60; i++) {
+      if (find.text('No contacts yet').evaluate().isNotEmpty) {
+        break;
+      }
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
 
     expect(find.byType(NavigationDestination), findsNWidgets(3));
     expect(find.text('Contacts'), findsWidgets);
-    expect(
-      find.text('Contact import and management will appear here.'),
-      findsOneWidget,
-    );
+    expect(find.text('No contacts yet'), findsOneWidget);
 
     await tester.tap(find.text('Campaigns').last);
     await tester.pumpAndSettle();
