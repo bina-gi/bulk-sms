@@ -9,8 +9,8 @@ import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_attempt.dart';
 import 'package:bulk_sms/features/campaigns/providers/queue_providers.dart';
+import 'package:bulk_sms/features/campaigns/screens/campaign_report_screen.dart';
 import 'package:bulk_sms/features/campaigns/services/queue_engine.dart';
-import 'package:bulk_sms/features/composer/screens/campaign_progress_screen.dart';
 import 'package:bulk_sms/features/composer/screens/compose_campaign_screen.dart';
 import 'package:bulk_sms/features/contacts/data/contact_repository.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
@@ -345,8 +345,8 @@ void main() {
 
       await tester.tap(find.text('Start Sending').last);
       for (var i = 0; i < 60; i++) {
-        if (find.byType(CampaignProgressScreen).evaluate().isNotEmpty &&
-            find.text('Status: PAUSED').evaluate().isNotEmpty) {
+        if (find.byType(CampaignReportScreen).evaluate().isNotEmpty &&
+            find.text('PAUSED').evaluate().isNotEmpty) {
           break;
         }
         await tester.runAsync(
@@ -356,9 +356,12 @@ void main() {
       }
       await tester.pumpAndSettle();
 
-      expect(find.byType(CampaignProgressScreen), findsOneWidget);
-      expect(find.text('Status: PAUSED'), findsOneWidget);
-      expect(find.text('Sent: 1 • Failed: 0 • Pending: 1 / 2'), findsOneWidget);
+      expect(find.byType(CampaignReportScreen), findsOneWidget);
+      expect(find.text('PAUSED'), findsOneWidget);
+      expect(
+        find.text('Sent: 1 • Failed: 0 • Pending: 1 (2 total)'),
+        findsOneWidget,
+      );
     },
   );
 }

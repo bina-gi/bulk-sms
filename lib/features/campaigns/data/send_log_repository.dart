@@ -219,6 +219,60 @@ class SendLogRepository {
     });
   }
 
+  /// Atomically resets selected `failed` rows in [campaignId] back to
+  /// `pending` for manual retry (optionally switching SIM slot/subscription),
+  /// and sets campaign status to `paused` ready for `QueueEngine`.
+  Future<int> requeueFailedLogsForRetry({
+    required int campaignId,
+    required List<int> logIds,
+    int? overrideSubscriptionId,
+    int? overrideSlotIndex,
+  }) {
+    if (logIds.isEmpty) {
+      return Future.value(0);
+    }
+    return guardDbCall('requeue failed logs for retry', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        var totalUpdated = 0;
+        const chunkSize = 900;
+        for (var offset = 0; offset < logIds.length; offset += chunkSize) {
+          final chunk = logIds.sublist(
+            offset,
+            offset + chunkSize > logIds.length
+                ? logIds.length
+                : offset + chunkSize,
+          );
+          final placeholders = List.filled(chunk.length, '?').join(',');
+          final values = <String, Object?>{
+            'status': SendLogStatus.pending.dbValue,
+            'error_code': null,
+            'sent_at': null,
+            if (overrideSubscriptionId != null)
+              'sim_subscription_id': overrideSubscriptionId,
+            if (overrideSlotIndex != null) 'sim_slot_index': overrideSlotIndex,
+          };
+          totalUpdated += await txn.update(
+            'send_logs',
+            values,
+            where: 'campaign_id = ? AND status = ? AND id IN ($placeholders)',
+            whereArgs: [campaignId, SendLogStatus.failed.dbValue, ...chunk],
+          );
+        }
+
+        if (totalUpdated > 0) {
+          await txn.update(
+            'campaigns',
+            {'status': CampaignStatus.paused.dbValue},
+            where: 'id = ?',
+            whereArgs: [campaignId],
+          );
+        }
+        return totalUpdated;
+      });
+    });
+  }
+
   /// Atomically cancels all remaining `pending` rows in [campaignId] and marks
   /// the campaign `cancelled`.
   Future<void> cancelCampaignAtomically(int campaignId) {

@@ -2,8 +2,8 @@ import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
+import 'package:bulk_sms/features/campaigns/screens/campaign_report_screen.dart';
 import 'package:bulk_sms/features/composer/controllers/compose_campaign_controller.dart';
-import 'package:bulk_sms/features/composer/screens/campaign_progress_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -132,7 +132,7 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
       case ComposeStartSucceeded(:final campaignId):
         await Navigator.of(context).pushReplacement<void, void>(
           MaterialPageRoute(
-            builder: (_) => CampaignProgressScreen(campaignId: campaignId),
+            builder: (_) => CampaignReportScreen(campaignId: campaignId),
           ),
         );
       case ComposeStartPermissionDenied(:final permanentlyDenied):
