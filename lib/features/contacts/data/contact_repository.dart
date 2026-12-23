@@ -1,6 +1,10 @@
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
+import 'package:sqflite/sqflite.dart';
+
+/// Lightweight projection of an existing contact row for deduplication.
+typedef ExistingContactRef = ({int id, bool isArchived});
 
 /// Repository for local [Contact] records.
 ///
@@ -170,6 +174,70 @@ class ContactRepository {
         where: 'id = ?',
         whereArgs: [id],
       );
+    });
+  }
+
+  /// Returns a lookup map of normalized `phone_number` -> [ExistingContactRef]
+  /// across both active and archived contacts.
+  Future<Map<String, ExistingContactRef>> getPhoneIndex({
+    DatabaseExecutor? executor,
+  }) {
+    return guardDbCall('load contact phone index', () async {
+      final db = executor ?? await _appDatabase.database;
+      final rows = await db.query(
+        'contacts',
+        columns: ['id', 'phone_number', 'deleted_at'],
+      );
+      final index = <String, ExistingContactRef>{};
+      for (final row in rows) {
+        index[row['phone_number']! as String] = (
+          id: row['id']! as int,
+          isArchived: row['deleted_at'] != null,
+        );
+      }
+      return index;
+    });
+  }
+
+  /// Applies inserts, updates, and restores for an import batch using a
+  /// single [DatabaseExecutor.batch] committed with `noResult: true`.
+  Future<void> applyImportBatch(
+    DatabaseExecutor executor, {
+    required List<Contact> inserts,
+    required List<({int id, int importBatchId, String name, String groupTag})>
+    updates,
+    required List<({int id, int importBatchId})> restores,
+  }) {
+    if (inserts.isEmpty && updates.isEmpty && restores.isEmpty) {
+      return Future.value();
+    }
+    return guardDbCall('apply import batch operations', () async {
+      final batch = executor.batch();
+      for (final contact in inserts) {
+        batch.insert('contacts', contact.toMap());
+      }
+      for (final update in updates) {
+        batch.update(
+          'contacts',
+          {
+            'import_batch_id': update.importBatchId,
+            'name': update.name,
+            'group_tag': update.groupTag,
+            'deleted_at': null,
+          },
+          where: 'id = ?',
+          whereArgs: [update.id],
+        );
+      }
+      for (final restore in restores) {
+        batch.update(
+          'contacts',
+          {'import_batch_id': restore.importBatchId, 'deleted_at': null},
+          where: 'id = ?',
+          whereArgs: [restore.id],
+        );
+      }
+      await batch.commit(noResult: true);
     });
   }
 
