@@ -1,15 +1,20 @@
+import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/core/widgets/error_state_view.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
+import 'package:bulk_sms/features/contacts/screens/contact_form_dialog.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_controller.dart';
 import 'package:bulk_sms/features/contacts/screens/import_wizard_screen.dart';
 import 'package:bulk_sms/features/contacts/services/import_models.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-/// Contacts directory screen with search, tag/batch filter chips, and lazy list.
+enum _ContactRowAction { edit, delete }
+
+/// Contacts directory screen with search, tag/batch filter chips, CRUD,
+/// archiving, lazy rendering, and multi-selection.
 class ContactsScreen extends ConsumerStatefulWidget {
   /// Creates a [ContactsScreen].
   const ContactsScreen({super.key});
@@ -35,6 +40,78 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
     if (result != null && mounted) {
       await ref.read(contactsControllerProvider.notifier).refresh();
     }
+  }
+
+  Future<void> _openAddContactDialog() async {
+    final controller = ref.read(contactsControllerProvider.notifier);
+    await showContactFormDialog(
+      context,
+      onSubmit: ({required rawPhone, required name, required groupTag}) =>
+          controller.addContact(
+            rawPhone: rawPhone,
+            name: name,
+            groupTag: groupTag,
+          ),
+    );
+  }
+
+  Future<void> _openEditContactDialog(Contact contact) async {
+    final controller = ref.read(contactsControllerProvider.notifier);
+    await showContactFormDialog(
+      context,
+      existing: contact,
+      onSubmit: ({required rawPhone, required name, required groupTag}) =>
+          controller.editContact(
+            existing: contact,
+            rawPhone: rawPhone,
+            name: name,
+            groupTag: groupTag,
+          ),
+    );
+  }
+
+  Future<void> _confirmArchiveContact(Contact contact) async {
+    final displayName = contact.name.isNotEmpty
+        ? contact.name
+        : contact.phoneNumber;
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete contact?',
+      message:
+          '"$displayName" will be archived and hidden from your directory. Send and campaign history will be kept.',
+      confirmLabel: 'Delete',
+      isDestructive: true,
+    );
+    if (confirmed && mounted) {
+      await ref
+          .read(contactsControllerProvider.notifier)
+          .archiveContact(contact.id!);
+    }
+  }
+
+  Future<void> _confirmArchiveBatch(ImportBatch batch) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete entire batch?',
+      message:
+          'All active contacts from "${batch.fileName}" will be archived. Send and campaign history will be kept.',
+      confirmLabel: 'Delete Batch',
+      isDestructive: true,
+    );
+    if (confirmed && mounted) {
+      await ref
+          .read(contactsControllerProvider.notifier)
+          .archiveBatch(batch.id!);
+    }
+  }
+
+  void _openComposePlaceholder(Set<int> selectedIds) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) =>
+            ComposePlaceholderScreen(selectedContactIds: selectedIds),
+      ),
+    );
   }
 
   void _toggleSearch() {
@@ -73,10 +150,30 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
             icon: Icon(_isSearching ? Icons.close : Icons.search),
             onPressed: _toggleSearch,
           ),
-          TextButton.icon(
-            onPressed: _openImportWizard,
+          IconButton(
+            tooltip: 'Import CSV/Excel',
             icon: const Icon(Icons.upload_file_outlined),
-            label: const Text('Import'),
+            onPressed: _openImportWizard,
+          ),
+          IconButton(
+            tooltip: 'Add contact',
+            icon: const Icon(Icons.person_add_outlined),
+            onPressed: _openAddContactDialog,
+          ),
+          IconButton(
+            tooltip: state.areAllFilteredSelected
+                ? 'Deselect all'
+                : 'Select all filtered',
+            icon: Icon(
+              state.areAllFilteredSelected
+                  ? Icons.deselect_outlined
+                  : Icons.select_all,
+            ),
+            onPressed: state.contacts.isEmpty
+                ? null
+                : (state.areAllFilteredSelected
+                      ? controller.deselectAll
+                      : controller.selectAllFiltered),
           ),
         ],
       ),
@@ -87,8 +184,15 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
             _ActiveBatchBar(
               batch: batch,
               counts: state.batchCounts[batch.id] ?? const DeliveryCounts(),
+              onDeleteBatch: () => _confirmArchiveBatch(batch),
             ),
           Expanded(child: _buildBody(state, controller)),
+          if (state.selectedCount > 0)
+            _SelectionActionBar(
+              selectedCount: state.selectedCount,
+              onDeselectAll: controller.deselectAll,
+              onCompose: () => _openComposePlaceholder(state.selectedIds),
+            ),
         ],
       ),
     );
@@ -113,7 +217,7 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
         title: hasFilter ? 'No matching contacts' : 'No contacts yet',
         subtitle: hasFilter
             ? 'Try clearing your search or choosing another filter.'
-            : 'Import contacts from a CSV or Excel file to get started.',
+            : 'Import contacts from a CSV or Excel file, or add one manually.',
         actionLabel: hasFilter ? 'Clear filters' : 'Import Contacts',
         onAction: hasFilter
             ? () {
@@ -132,7 +236,15 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
         final contact = state.contacts[index];
         final counts =
             state.contactCounts[contact.id] ?? const DeliveryCounts();
-        return _ContactListItem(contact: contact, counts: counts);
+        final isSelected = contact.id != null && state.isSelected(contact.id!);
+        return _ContactListItem(
+          contact: contact,
+          counts: counts,
+          isSelected: isSelected,
+          onToggleSelection: () => controller.toggleSelection(contact.id!),
+          onEdit: () => _openEditContactDialog(contact),
+          onDelete: () => _confirmArchiveContact(contact),
+        );
       },
     );
   }
@@ -186,10 +298,15 @@ class _FilterChipBar extends StatelessWidget {
 }
 
 class _ActiveBatchBar extends StatelessWidget {
-  const _ActiveBatchBar({required this.batch, required this.counts});
+  const _ActiveBatchBar({
+    required this.batch,
+    required this.counts,
+    required this.onDeleteBatch,
+  });
 
   final ImportBatch batch;
   final DeliveryCounts counts;
+  final VoidCallback onDeleteBatch;
 
   @override
   Widget build(BuildContext context) {
@@ -197,7 +314,7 @@ class _ActiveBatchBar extends StatelessWidget {
     return Material(
       color: colors.surfaceContainerHighest,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
         child: Row(
           children: [
             Expanded(
@@ -207,6 +324,11 @@ class _ActiveBatchBar extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            TextButton(
+              onPressed: onDeleteBatch,
+              style: TextButton.styleFrom(foregroundColor: colors.error),
+              child: const Text('Delete entire batch'),
+            ),
           ],
         ),
       ),
@@ -215,10 +337,21 @@ class _ActiveBatchBar extends StatelessWidget {
 }
 
 class _ContactListItem extends StatelessWidget {
-  const _ContactListItem({required this.contact, required this.counts});
+  const _ContactListItem({
+    required this.contact,
+    required this.counts,
+    required this.isSelected,
+    required this.onToggleSelection,
+    required this.onEdit,
+    required this.onDelete,
+  });
 
   final Contact contact;
   final DeliveryCounts counts;
+  final bool isSelected;
+  final VoidCallback onToggleSelection;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -233,6 +366,10 @@ class _ContactListItem extends StatelessWidget {
     ];
 
     return ListTile(
+      leading: Checkbox(
+        value: isSelected,
+        onChanged: (_) => onToggleSelection(),
+      ),
       title: Text(displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: subtitleParts.isEmpty
           ? null
@@ -241,6 +378,88 @@ class _ContactListItem extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+      onTap: onToggleSelection,
+      trailing: PopupMenuButton<_ContactRowAction>(
+        onSelected: (action) {
+          switch (action) {
+            case _ContactRowAction.edit:
+              onEdit();
+            case _ContactRowAction.delete:
+              onDelete();
+          }
+        },
+        itemBuilder: (context) => const [
+          PopupMenuItem(value: _ContactRowAction.edit, child: Text('Edit')),
+          PopupMenuItem(value: _ContactRowAction.delete, child: Text('Delete')),
+        ],
+      ),
+    );
+  }
+}
+
+class _SelectionActionBar extends StatelessWidget {
+  const _SelectionActionBar({
+    required this.selectedCount,
+    required this.onDeselectAll,
+    required this.onCompose,
+  });
+
+  final int selectedCount;
+  final VoidCallback onDeselectAll;
+  final VoidCallback onCompose;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      elevation: 2,
+      color: colors.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '$selectedCount Selected',
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  color: colors.onSecondaryContainer,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: onDeselectAll,
+              child: const Text('Deselect all'),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: onCompose,
+              icon: const Icon(Icons.send_outlined),
+              label: const Text('Compose'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Placeholder route opened when tapping Compose from the contacts action bar.
+class ComposePlaceholderScreen extends StatelessWidget {
+  /// Creates a [ComposePlaceholderScreen].
+  const ComposePlaceholderScreen({super.key, required this.selectedContactIds});
+
+  /// Contact IDs selected for the upcoming campaign.
+  final Set<int> selectedContactIds;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Compose Campaign')),
+      body: EmptyStateView(
+        icon: Icons.edit_note_outlined,
+        title: '${selectedContactIds.length} Contacts Selected',
+        subtitle: 'Multi-message composer and SIM selection will appear here.',
+      ),
     );
   }
 }

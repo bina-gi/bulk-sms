@@ -71,6 +71,7 @@ class ContactsDirectoryState {
     this.batchCounts = const {},
     this.filter = const AllContactsFilter(),
     this.searchQuery = '',
+    this.selectedIds = const {},
     this.error,
   });
 
@@ -98,8 +99,22 @@ class ContactsDirectoryState {
   /// Live search text applied to name and phone number.
   final String searchQuery;
 
+  /// Selected active contact IDs (survives filtering and search changes).
+  final Set<int> selectedIds;
+
   /// Most recent directory load error, if any.
   final AppException? error;
+
+  /// Total selected contacts count.
+  int get selectedCount => selectedIds.length;
+
+  /// Whether [contactId] is currently selected.
+  bool isSelected(int contactId) => selectedIds.contains(contactId);
+
+  /// Whether every contact in the current filtered list is selected.
+  bool get areAllFilteredSelected =>
+      contacts.isNotEmpty &&
+      contacts.every((contact) => selectedIds.contains(contact.id));
 
   /// Returns a copy with updated fields.
   ContactsDirectoryState copyWith({
@@ -111,6 +126,7 @@ class ContactsDirectoryState {
     Map<int, DeliveryCounts>? batchCounts,
     ContactsFilter? filter,
     String? searchQuery,
+    Set<int>? selectedIds,
     AppException? error,
     bool clearError = false,
   }) {
@@ -123,18 +139,24 @@ class ContactsDirectoryState {
       batchCounts: batchCounts ?? this.batchCounts,
       filter: filter ?? this.filter,
       searchQuery: searchQuery ?? this.searchQuery,
+      selectedIds: selectedIds ?? this.selectedIds,
       error: clearError ? null : (error ?? this.error),
     );
   }
 }
 
-/// Riverpod controller managing contact directory queries, search, and filters.
+/// Riverpod controller managing contacts directory, filters, CRUD, archiving,
+/// and multi-selection.
 class ContactsController extends Notifier<ContactsDirectoryState> {
   int _loadSeq = 0;
 
   @override
   ContactsDirectoryState build() {
-    Future.microtask(refresh);
+    Future.microtask(() {
+      if (_loadSeq == 0 && ref.mounted) {
+        refresh();
+      }
+    });
     return const ContactsDirectoryState(isLoading: true);
   }
 
@@ -157,26 +179,22 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
           ? activeFilter.batch.id
           : null;
 
-      final results = await Future.wait([
-        contactRepo.getAll(
-          groupTag: groupTag,
-          importBatchId: batchId,
-          searchQuery: state.searchQuery,
-        ),
-        contactRepo.getDistinctGroupTags(),
-        batchRepo.getActiveBatches(),
-        contactRepo.getDeliveryCountsByContact(),
-        batchRepo.getDeliveryCountsByBatch(),
-      ]);
+      final contactsInitial = await contactRepo.getAll(
+        groupTag: groupTag,
+        importBatchId: batchId,
+        searchQuery: state.searchQuery,
+      );
+      final tags = await contactRepo.getDistinctGroupTags();
+      final batches = await batchRepo.getActiveBatches();
+      final contactCounts = await contactRepo.getDeliveryCountsByContact();
+      final batchCounts = await batchRepo.getDeliveryCountsByBatch();
 
       if (!ref.mounted || seq != _loadSeq) {
         return;
       }
 
       var nextFilter = activeFilter;
-      final batches = results[2] as List<ImportBatch>;
-      final tags = results[1] as List<String>;
-      var contacts = results[0] as List<Contact>;
+      var contacts = contactsInitial;
 
       // If the active tag or batch no longer exists after updates, reset to All.
       final filterVanished = switch (activeFilter) {
@@ -200,8 +218,8 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
         contacts: contacts,
         groupTags: tags,
         activeBatches: batches,
-        contactCounts: results[3] as Map<int, DeliveryCounts>,
-        batchCounts: results[4] as Map<int, DeliveryCounts>,
+        contactCounts: contactCounts,
+        batchCounts: batchCounts,
         filter: nextFilter,
       );
     } catch (error, stackTrace) {
@@ -217,7 +235,8 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
     }
   }
 
-  /// Updates the live search query and reloads matching contacts.
+  /// Updates the live search query and reloads matching contacts while
+  /// preserving existing selections.
   Future<void> setSearchQuery(String query) async {
     if (query == state.searchQuery) {
       return;
@@ -226,12 +245,108 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
     await refresh();
   }
 
-  /// Switches the active filter chip and reloads matching contacts.
+  /// Switches the active filter chip and reloads matching contacts while
+  /// preserving existing selections.
   Future<void> setFilter(ContactsFilter filter) async {
     if (filter == state.filter) {
       return;
     }
     state = state.copyWith(filter: filter);
+    await refresh();
+  }
+
+  /// Toggles selection for an active [contactId] present in the visible list.
+  void toggleSelection(int contactId) {
+    final next = Set<int>.from(state.selectedIds);
+    if (next.contains(contactId)) {
+      next.remove(contactId);
+    } else {
+      final isVisibleActive = state.contacts.any(
+        (c) => c.id == contactId && !c.isArchived,
+      );
+      if (!isVisibleActive) {
+        return;
+      }
+      next.add(contactId);
+    }
+    state = state.copyWith(selectedIds: Set<int>.unmodifiable(next));
+  }
+
+  /// Adds all active contacts currently matching the filter to [selectedIds].
+  void selectAllFiltered() {
+    final next = Set<int>.from(state.selectedIds);
+    for (final contact in state.contacts) {
+      if (contact.id != null && !contact.isArchived) {
+        next.add(contact.id!);
+      }
+    }
+    state = state.copyWith(selectedIds: Set<int>.unmodifiable(next));
+  }
+
+  /// Clears all selected contact IDs across all filters.
+  void deselectAll() {
+    if (state.selectedIds.isEmpty) {
+      return;
+    }
+    state = state.copyWith(selectedIds: const {});
+  }
+
+  /// Adds a contact validated with `PhoneNormalizer`, restoring any archived match.
+  Future<Contact> addContact({
+    required String rawPhone,
+    String name = '',
+    String groupTag = '',
+  }) async {
+    final saved = await ref
+        .read(contactRepositoryProvider)
+        .addOrRestore(rawPhone: rawPhone, name: name, groupTag: groupTag);
+    await refresh();
+    return saved;
+  }
+
+  /// Validates and updates an existing contact.
+  Future<Contact> editContact({
+    required Contact existing,
+    required String rawPhone,
+    required String name,
+    required String groupTag,
+  }) async {
+    final updated = await ref
+        .read(contactRepositoryProvider)
+        .updateValidated(
+          existing: existing,
+          rawPhone: rawPhone,
+          name: name,
+          groupTag: groupTag,
+        );
+    await refresh();
+    return updated;
+  }
+
+  /// Soft-deletes (archives) a single contact and removes it from selection.
+  Future<void> archiveContact(int contactId) async {
+    await ref.read(contactRepositoryProvider).archive(contactId);
+    if (state.selectedIds.contains(contactId)) {
+      final next = Set<int>.from(state.selectedIds)..remove(contactId);
+      state = state.copyWith(selectedIds: Set<int>.unmodifiable(next));
+    }
+    await refresh();
+  }
+
+  /// Soft-deletes all active contacts in [batchId] and prunes archived IDs
+  /// from [selectedIds].
+  Future<void> archiveBatch(int batchId) async {
+    final repo = ref.read(contactRepositoryProvider);
+    await repo.archiveByBatch(batchId);
+    if (state.selectedIds.isNotEmpty) {
+      final activeContacts = await repo.getAll();
+      final activeIds = activeContacts.map((c) => c.id!).toSet();
+      state = state.copyWith(
+        selectedIds: Set<int>.unmodifiable(
+          state.selectedIds.intersection(activeIds),
+        ),
+      );
+    }
     await refresh();
   }
 }
