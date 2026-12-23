@@ -106,11 +106,65 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
     }
   }
 
-  void _openComposePlaceholder(Set<int> selectedIds) {
-    Navigator.of(context).push<void>(
+  Future<void> _openComposePlaceholder(Set<int> selectedIds) async {
+    await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => ComposeCampaignScreen(selectedContactIds: selectedIds),
       ),
+    );
+    if (mounted) {
+      await ref.read(contactsControllerProvider.notifier).refresh();
+    }
+  }
+
+  Future<void> _openBatchStatsSheet(ContactsDirectoryState state) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        final summaries = state.allBatchSummaries;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Text(
+                  'Import Batch Statistics',
+                  style: Theme.of(sheetContext).textTheme.titleMedium,
+                ),
+              ),
+              if (summaries.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('No import batches yet.'),
+                )
+              else
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: summaries.length,
+                    itemBuilder: (context, index) {
+                      final summary = summaries[index];
+                      final activePart = summary.activeContactCount == 0
+                          ? 'All archived'
+                          : '${summary.activeContactCount} active';
+                      return ListTile(
+                        leading: const Icon(Icons.insert_drive_file_outlined),
+                        title: Text(summary.batch.fileName),
+                        subtitle: Text(
+                          'Imported: ${summary.batch.importedCount} ($activePart) • '
+                          'Sent: ${summary.sentCount} • Successful: ${summary.successfulCount}',
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -154,6 +208,11 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
             tooltip: 'Import CSV/Excel',
             icon: const Icon(Icons.upload_file_outlined),
             onPressed: _openImportWizard,
+          ),
+          IconButton(
+            tooltip: 'Import batch statistics',
+            icon: const Icon(Icons.analytics_outlined),
+            onPressed: () => _openBatchStatsSheet(state),
           ),
           IconButton(
             tooltip: 'Add contact',
@@ -362,7 +421,7 @@ class _ContactListItem extends StatelessWidget {
       if (contact.name.isNotEmpty) contact.phoneNumber,
       if (contact.groupTag.isNotEmpty) contact.groupTag,
       if (counts.sentCount > 0)
-        'Sent ${counts.sentCount} (${counts.successfulCount} ok)',
+        'Sent: ${counts.sentCount} • Successful: ${counts.successfulCount}',
     ];
 
     return ListTile(

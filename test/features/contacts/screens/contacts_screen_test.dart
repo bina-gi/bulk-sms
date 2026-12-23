@@ -1,5 +1,10 @@
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
+import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
+import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
+import 'package:bulk_sms/features/campaigns/models/campaign.dart';
+import 'package:bulk_sms/features/campaigns/models/send_log.dart';
+import 'package:bulk_sms/features/campaigns/models/sms_error_code.dart';
 import 'package:bulk_sms/features/contacts/data/contact_repository.dart';
 import 'package:bulk_sms/features/contacts/data/import_batch_repository.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
@@ -182,5 +187,106 @@ void main() {
       expect(find.text('+251911223344'), findsOneWidget);
     },
     timeout: const Timeout(Duration(seconds: 30)),
+  );
+
+  testWidgets(
+    'displays per-contact and per-import-batch delivery stats including archived batch history',
+    (WidgetTester tester) async {
+      await tester.runAsync(() async {
+        final activeBatch = await batchRepo.insert(
+          const ImportBatch(
+            fileName: 'active.csv',
+            fileType: ImportFileType.csv,
+            importedCount: 1,
+            createdAt: 100,
+          ),
+        );
+        final archivedBatch = await batchRepo.insert(
+          const ImportBatch(
+            fileName: 'old_archived.csv',
+            fileType: ImportFileType.csv,
+            importedCount: 1,
+            createdAt: 200,
+          ),
+        );
+        final c1 = await contactRepo.insert(
+          Contact(
+            importBatchId: activeBatch.id,
+            name: 'Abebe',
+            phoneNumber: '+251911000001',
+            createdAt: 10,
+          ),
+        );
+        final c2 = await contactRepo.insert(
+          Contact(
+            importBatchId: archivedBatch.id,
+            name: 'Archived Contact',
+            phoneNumber: '+251911000002',
+            createdAt: 11,
+          ),
+        );
+
+        final camp = await CampaignRepository(appDb).createWithMessages(
+          const Campaign(
+            title: 'Stats',
+            simMode: SimMode.single,
+            simSubscriptionId: 1,
+            createdAt: 50,
+          ),
+          const [CampaignMessage(campaignId: 0, sequenceOrder: 1, body: 'Hi')],
+        );
+        final msgId = camp.messages.first.id!;
+        await SendLogRepository(appDb).insertAll([
+          SendLog(
+            campaignId: camp.campaign.id!,
+            contactId: c1.id!,
+            messageId: msgId,
+            phoneSnapshot: c1.phoneNumber,
+            status: SendLogStatus.sent,
+          ),
+          SendLog(
+            campaignId: camp.campaign.id!,
+            contactId: c1.id!,
+            messageId: msgId,
+            phoneSnapshot: c1.phoneNumber,
+            status: SendLogStatus.failed,
+            errorCode: SmsErrorCode.noService,
+          ),
+          SendLog(
+            campaignId: camp.campaign.id!,
+            contactId: c2.id!,
+            messageId: msgId,
+            phoneSnapshot: c2.phoneNumber,
+            status: SendLogStatus.delivered,
+          ),
+        ]);
+        await contactRepo.archive(c2.id!, deletedAtMs: 500);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [appDatabaseProvider.overrideWithValue(appDb)],
+          child: const MaterialApp(home: ContactsScreen()),
+        ),
+      );
+      await _pumpUntilFound(tester, find.text('Abebe'));
+
+      expect(find.textContaining('Sent: 2 • Successful: 1'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Import batch statistics'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Import Batch Statistics'), findsOneWidget);
+      expect(find.text('active.csv'), findsWidgets);
+      expect(find.text('old_archived.csv'), findsOneWidget);
+      expect(
+        find.text('Imported: 1 (All archived) • Sent: 1 • Successful: 1'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Imported: 1 (1 active) • Sent: 2 • Successful: 1'),
+        findsOneWidget,
+      );
+    },
   );
 }

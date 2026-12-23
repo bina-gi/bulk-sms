@@ -2,6 +2,9 @@ import 'package:bulk_sms/core/native/debug_sms_test_screen.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/providers/queue_providers.dart';
+import 'package:bulk_sms/features/campaigns/screens/campaign_history_controller.dart';
+import 'package:bulk_sms/features/campaigns/screens/campaign_history_screen.dart';
+import 'package:bulk_sms/features/contacts/screens/contacts_controller.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -124,11 +127,7 @@ class _AppShellState extends ConsumerState<AppShell> {
         index: activeTab.index,
         children: [
           const ContactsScreen(),
-          const _TabPlaceholderScaffold(
-            icon: Icons.campaign_outlined,
-            title: 'Campaigns',
-            subtitle: 'Campaign history and delivery reports will appear here.',
-          ),
+          const CampaignHistoryScreen(),
           _TabPlaceholderScaffold(
             icon: Icons.settings_outlined,
             title: 'Settings',
@@ -147,7 +146,13 @@ class _AppShellState extends ConsumerState<AppShell> {
       bottomNavigationBar: NavigationBar(
         selectedIndex: activeTab.index,
         onDestinationSelected: (index) {
-          ref.read(appTabProvider.notifier).select(AppTab.values[index]);
+          final selected = AppTab.values[index];
+          ref.read(appTabProvider.notifier).select(selected);
+          if (selected == AppTab.contacts) {
+            ref.read(contactsControllerProvider.notifier).refresh();
+          } else if (selected == AppTab.campaigns) {
+            ref.read(campaignHistoryControllerProvider.notifier).refresh();
+          }
         },
         destinations: [
           for (final tab in AppTab.values)

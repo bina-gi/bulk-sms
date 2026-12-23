@@ -1,5 +1,6 @@
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
+import 'package:bulk_sms/features/contacts/data/import_batch_repository.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -69,6 +70,7 @@ class ContactsDirectoryState {
     this.activeBatches = const [],
     this.contactCounts = const {},
     this.batchCounts = const {},
+    this.allBatchSummaries = const [],
     this.filter = const AllContactsFilter(),
     this.searchQuery = '',
     this.selectedIds = const {},
@@ -92,6 +94,9 @@ class ContactsDirectoryState {
 
   /// Sent & successful counts keyed by `import_batch.id`.
   final Map<int, DeliveryCounts> batchCounts;
+
+  /// All import batches (active and fully archived) with delivery totals.
+  final List<BatchDeliverySummary> allBatchSummaries;
 
   /// Currently selected filter chip.
   final ContactsFilter filter;
@@ -124,6 +129,7 @@ class ContactsDirectoryState {
     List<ImportBatch>? activeBatches,
     Map<int, DeliveryCounts>? contactCounts,
     Map<int, DeliveryCounts>? batchCounts,
+    List<BatchDeliverySummary>? allBatchSummaries,
     ContactsFilter? filter,
     String? searchQuery,
     Set<int>? selectedIds,
@@ -137,6 +143,7 @@ class ContactsDirectoryState {
       activeBatches: activeBatches ?? this.activeBatches,
       contactCounts: contactCounts ?? this.contactCounts,
       batchCounts: batchCounts ?? this.batchCounts,
+      allBatchSummaries: allBatchSummaries ?? this.allBatchSummaries,
       filter: filter ?? this.filter,
       searchQuery: searchQuery ?? this.searchQuery,
       selectedIds: selectedIds ?? this.selectedIds,
@@ -188,6 +195,7 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
       final batches = await batchRepo.getActiveBatches();
       final contactCounts = await contactRepo.getDeliveryCountsByContact();
       final batchCounts = await batchRepo.getDeliveryCountsByBatch();
+      final allBatchSummaries = await batchRepo.getAllBatchStatistics();
 
       if (!ref.mounted || seq != _loadSeq) {
         return;
@@ -220,6 +228,7 @@ class ContactsController extends Notifier<ContactsDirectoryState> {
         activeBatches: batches,
         contactCounts: contactCounts,
         batchCounts: batchCounts,
+        allBatchSummaries: allBatchSummaries,
         filter: nextFilter,
       );
     } catch (error, stackTrace) {

@@ -17,6 +17,60 @@ class CampaignWithMessages {
   final List<CampaignMessage> messages;
 }
 
+/// Query-aggregated history summary for a [Campaign] computed directly from
+/// `send_logs` (including archived contacts via snapshots).
+class CampaignHistoryItem {
+  /// Creates a [CampaignHistoryItem].
+  const CampaignHistoryItem({
+    required this.campaign,
+    required this.totalCount,
+    required this.successfulCount,
+    required this.unsuccessfulCount,
+    required this.pendingCount,
+    required this.cancelledCount,
+  });
+
+  /// Persisted campaign metadata.
+  final Campaign campaign;
+
+  /// Total queued `send_logs` rows for [campaign].
+  final int totalCount;
+
+  /// Rows with `status` in (`sent`, `delivered`).
+  final int successfulCount;
+
+  /// Rows with `status = 'failed'`.
+  final int unsuccessfulCount;
+
+  /// Rows with `status` in (`pending`, `sending`).
+  final int pendingCount;
+
+  /// Rows with `status = 'cancelled'`.
+  final int cancelledCount;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CampaignHistoryItem &&
+          runtimeType == other.runtimeType &&
+          campaign == other.campaign &&
+          totalCount == other.totalCount &&
+          successfulCount == other.successfulCount &&
+          unsuccessfulCount == other.unsuccessfulCount &&
+          pendingCount == other.pendingCount &&
+          cancelledCount == other.cancelledCount;
+
+  @override
+  int get hashCode => Object.hash(
+    campaign,
+    totalCount,
+    successfulCount,
+    unsuccessfulCount,
+    pendingCount,
+    cancelledCount,
+  );
+}
+
 /// Repository for [Campaign] and [CampaignMessage] persistence.
 class CampaignRepository {
   /// Creates a [CampaignRepository].
@@ -261,6 +315,49 @@ class CampaignRepository {
         orderBy: 'sequence_order ASC, id ASC',
       );
       return rows.map(CampaignMessage.fromMap).toList(growable: false);
+    });
+  }
+
+  /// Queries all campaigns with live `total`, `successful` (`sent`/`delivered`),
+  /// `unsuccessful` (`failed`), `pending`, and `cancelled` counts aggregated
+  /// directly from `send_logs`.
+  Future<List<CampaignHistoryItem>> getHistorySummaries() {
+    return guardDbCall('list campaign history summaries', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT
+          c.*,
+          COUNT(sl.id) AS total_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sent', 'delivered') THEN 1 ELSE 0
+          END), 0) AS successful_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status = 'failed' THEN 1 ELSE 0
+          END), 0) AS unsuccessful_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('pending', 'sending') THEN 1 ELSE 0
+          END), 0) AS pending_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status = 'cancelled' THEN 1 ELSE 0
+          END), 0) AS cancelled_count
+        FROM campaigns c
+        LEFT JOIN send_logs sl ON sl.campaign_id = c.id
+        GROUP BY c.id
+        ORDER BY c.created_at DESC, c.id DESC
+        ''');
+
+      return rows
+          .map(
+            (row) => CampaignHistoryItem(
+              campaign: Campaign.fromMap(row),
+              totalCount: (row['total_count'] as int?) ?? 0,
+              successfulCount: (row['successful_count'] as int?) ?? 0,
+              unsuccessfulCount: (row['unsuccessful_count'] as int?) ?? 0,
+              pendingCount: (row['pending_count'] as int?) ?? 0,
+              cancelledCount: (row['cancelled_count'] as int?) ?? 0,
+            ),
+          )
+          .toList(growable: false);
     });
   }
 }
