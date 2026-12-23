@@ -1,9 +1,7 @@
 import 'package:bulk_sms/core/errors/app_exception.dart';
-import 'package:bulk_sms/core/native/debug_sms_test_screen.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/features/settings/data/settings_repository.dart';
 import 'package:bulk_sms/features/settings/screens/settings_controller.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -301,22 +299,6 @@ class SettingsScreen extends ConsumerWidget {
               ),
             ),
           ),
-          if (kDebugMode) ...[
-            const SizedBox(height: 12),
-            Card(
-              child: ListTile(
-                leading: const Icon(Icons.bug_report_outlined),
-                title: const Text('Debug SMS Test'),
-                subtitle: const Text(
-                  'Verify SIMs, manual test SMS, and lock-screen ticker',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => Navigator.of(context).push<void>(
-                  MaterialPageRoute(builder: (_) => const DebugSmsTestScreen()),
-                ),
-              ),
-            ),
-          ],
           const SizedBox(height: 12),
           Card(
             child: ListTile(
