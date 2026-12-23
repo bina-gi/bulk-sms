@@ -1,0 +1,630 @@
+import 'dart:async';
+
+import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/core/errors/app_exception.dart';
+import 'package:bulk_sms/core/native/sms_bridge.dart';
+import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
+import 'package:bulk_sms/features/campaigns/data/send_attempt_repository.dart';
+import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
+import 'package:bulk_sms/features/campaigns/models/campaign.dart';
+import 'package:bulk_sms/features/campaigns/models/send_attempt.dart';
+import 'package:bulk_sms/features/campaigns/models/send_log.dart';
+import 'package:bulk_sms/features/campaigns/models/sms_error_code.dart';
+import 'package:bulk_sms/features/campaigns/services/queue_engine.dart';
+import 'package:bulk_sms/features/contacts/data/contact_repository.dart';
+import 'package:bulk_sms/features/contacts/models/contact.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _ScheduledTimer implements QueueTimer {
+  _ScheduledTimer(this.fireAt, this.onFire);
+
+  final DateTime fireAt;
+  final void Function() onFire;
+  bool cancelled = false;
+  bool fired = false;
+
+  @override
+  bool get isActive => !cancelled && !fired;
+
+  @override
+  void cancel() {
+    cancelled = true;
+  }
+}
+
+class _DelayWaiter {
+  _DelayWaiter(this.completeAt, this.completer);
+
+  final DateTime completeAt;
+  final Completer<void> completer;
+}
+
+class _FakeClock implements QueueClock {
+  _FakeClock(this._now);
+
+  DateTime _now;
+  final List<_ScheduledTimer> _timers = [];
+  final List<_DelayWaiter> _delays = [];
+  final List<Duration> recordedDelays = [];
+
+  @override
+  DateTime now() => _now;
+
+  void setNow(DateTime next) {
+    _now = next;
+  }
+
+  Future<void> advance(Duration duration) async {
+    _now = _now.add(duration);
+    for (final timer in List.of(_timers)) {
+      if (!timer.cancelled && !timer.fired && !timer.fireAt.isAfter(_now)) {
+        timer.fired = true;
+        timer.onFire();
+      }
+    }
+    for (final waiter in List.of(_delays)) {
+      if (!waiter.completer.isCompleted && !waiter.completeAt.isAfter(_now)) {
+        waiter.completer.complete();
+      }
+    }
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  @override
+  QueueTimer startTimer(Duration duration, void Function() onFire) {
+    final timer = _ScheduledTimer(_now.add(duration), onFire);
+    _timers.add(timer);
+    return timer;
+  }
+
+  @override
+  Future<void> delay(Duration duration) {
+    recordedDelays.add(duration);
+    final completer = Completer<void>();
+    _delays.add(_DelayWaiter(_now.add(duration), completer));
+    return completer.future;
+  }
+}
+
+class _FakePermissionGateway implements SmsPermissionGateway {
+  SmsPermissionStatus current = const SmsPermissionStatus(
+    sendSmsGranted: true,
+    phoneStateGranted: true,
+    notificationGranted: true,
+    permanentlyDenied: false,
+  );
+
+  @override
+  Future<SmsPermissionStatus> checkStatus() async => current;
+
+  @override
+  Future<SmsPermissionStatus> requestPermissions() async => current;
+
+  @override
+  Future<bool> requestNotificationPermission() async => true;
+
+  @override
+  Future<bool> openAppSettings() async => true;
+}
+
+class _DispatchedSmsCall {
+  const _DispatchedSmsCall({
+    required this.logId,
+    required this.attemptId,
+    required this.phoneNumber,
+    required this.message,
+    required this.subscriptionId,
+  });
+
+  final int logId;
+  final int attemptId;
+  final String phoneNumber;
+  final String message;
+  final int subscriptionId;
+}
+
+class _FakeSmsBridge extends SmsBridge {
+  final StreamController<SmsDispatchEvent> eventController =
+      StreamController<SmsDispatchEvent>.broadcast();
+
+  List<SimInfo> sims = const [
+    SimInfo(
+      subscriptionId: 1,
+      slotIndex: 0,
+      carrierName: 'Ethio',
+      displayName: 'SIM 1',
+    ),
+    SimInfo(
+      subscriptionId: 2,
+      slotIndex: 1,
+      carrierName: 'Safaricom',
+      displayName: 'SIM 2',
+    ),
+  ];
+
+  final List<_DispatchedSmsCall> calls = [];
+  final List<String> foregroundEvents = [];
+  Future<void> Function(_DispatchedSmsCall call)? onSend;
+
+  @override
+  Stream<SmsDispatchEvent> get events => eventController.stream;
+
+  @override
+  Future<List<SimInfo>> getAvailableSims() async => sims;
+
+  @override
+  Future<void> sendSms({
+    required int logId,
+    required int attemptId,
+    required String phoneNumber,
+    required String message,
+    required int subscriptionId,
+  }) async {
+    final call = _DispatchedSmsCall(
+      logId: logId,
+      attemptId: attemptId,
+      phoneNumber: phoneNumber,
+      message: message,
+      subscriptionId: subscriptionId,
+    );
+    calls.add(call);
+    if (onSend != null) {
+      await onSend!(call);
+    }
+  }
+
+  @override
+  Future<void> startForegroundService({
+    String title = 'Bulk SMS',
+    String text = 'Sending SMS...',
+    int? progress,
+    int? max,
+  }) async {
+    foregroundEvents.add('start');
+  }
+
+  @override
+  Future<void> updateNotification({
+    String title = 'Bulk SMS',
+    required String text,
+    int? progress,
+    int? max,
+  }) async {
+    foregroundEvents.add('update:$text');
+  }
+
+  @override
+  Future<void> stopForegroundService() async {
+    foregroundEvents.add('stop');
+  }
+
+  void emitEvent(SmsDispatchEvent event) {
+    eventController.add(event);
+  }
+
+  Future<void> dispose() => eventController.close();
+}
+
+Future<void> _waitUntil(
+  FutureOr<bool> Function() predicate, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!await predicate()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for async queue condition.');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+void main() {
+  sqfliteFfiInit();
+
+  late AppDatabase db;
+  late ContactRepository contactRepo;
+  late CampaignRepository campaignRepo;
+  late SendLogRepository sendLogRepo;
+  late SendAttemptRepository sendAttemptRepo;
+  late _FakeClock clock;
+  late _FakePermissionGateway permissionGateway;
+  late _FakeSmsBridge bridge;
+  late QueueEngine engine;
+
+  setUp(() async {
+    db = AppDatabase(
+      databaseFactory: databaseFactoryFfi,
+      dbPath: inMemoryDatabasePath,
+    );
+    await db.database;
+    contactRepo = ContactRepository(db);
+    campaignRepo = CampaignRepository(db);
+    sendLogRepo = SendLogRepository(db);
+    sendAttemptRepo = SendAttemptRepository(db);
+    clock = _FakeClock(DateTime(2026, 6, 1, 9, 0));
+    permissionGateway = _FakePermissionGateway();
+    bridge = _FakeSmsBridge();
+    engine = QueueEngine(
+      campaignRepository: campaignRepo,
+      sendLogRepository: sendLogRepo,
+      bridge: bridge,
+      permissionService: SmsPermissionService(permissionGateway),
+      clock: clock,
+    );
+  });
+
+  tearDown(() async {
+    await engine.dispose();
+    await bridge.dispose();
+    await db.close();
+  });
+
+  Future<List<Contact>> seedContacts(int count) async {
+    final saved = <Contact>[];
+    for (var i = 0; i < count; i++) {
+      final numSuffix = (1000000 + i).toString().padLeft(8, '0');
+      saved.add(
+        await contactRepo.insert(
+          Contact(
+            name: 'User $i',
+            phoneNumber: '+2519$numSuffix',
+            createdAt: 1000 + i,
+          ),
+        ),
+      );
+    }
+    return saved;
+  }
+
+  test(
+    'createCampaignWithQueue orders per-contact sequentially and splits alternate SIMs by recipient index',
+    () async {
+      final contacts = await seedContacts(3);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Launch',
+        contacts: contacts,
+        messageBodies: const ['Hello {name}', 'Follow up {name}'],
+        simMode: SimMode.alternate,
+        sims: bridge.sims,
+        delayMs: 3000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      final logs = await sendLogRepo.findByCampaign(created.campaign.id!);
+      expect(logs, hasLength(6));
+
+      // Per-contact sequential: (C0, M0), (C0, M1), (C1, M0), (C1, M1), (C2, M0), (C2, M1)
+      expect(logs.map((l) => l.contactId).toList(), [
+        contacts[0].id,
+        contacts[0].id,
+        contacts[1].id,
+        contacts[1].id,
+        contacts[2].id,
+        contacts[2].id,
+      ]);
+      expect(logs.map((l) => l.simSubscriptionId).toList(), [1, 1, 2, 2, 1, 1]);
+      expect(logs.map((l) => l.simSlotIndex).toList(), [0, 0, 1, 1, 0, 0]);
+    },
+  );
+
+  test(
+    'persists sending + attempt before native call, throttles by max(delay, 2.5s * segments), and expands {name}',
+    () async {
+      final contacts = await seedContacts(2);
+      final longTwoSegmentBody = '${'a' * 165} {name}'; // 2 GSM-7 segments
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Throttle Test',
+        contacts: contacts,
+        messageBodies: [longTwoSegmentBody],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 1000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      var persistedBeforeNative = false;
+      bridge.onSend = (call) async {
+        final storedLog = await sendLogRepo.findById(call.logId);
+        final storedAttempt = await sendAttemptRepo.findById(call.attemptId);
+        persistedBeforeNative =
+            storedLog?.status == SendLogStatus.sending &&
+            storedAttempt?.result == SendAttemptResult.pending;
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+
+      await engine.startCampaign(created.campaign.id!);
+      await _waitUntil(() => bridge.calls.length == 1);
+      await _waitUntil(() => clock.recordedDelays.isNotEmpty);
+
+      expect(bridge.calls, hasLength(1));
+      expect(persistedBeforeNative, isTrue);
+      expect(bridge.calls.first.message, endsWith(' User 0'));
+
+      // Throttle should wait max(1000ms, 2500ms * 2 segments) = 5000ms before #2.
+      expect(clock.recordedDelays, [const Duration(milliseconds: 5000)]);
+
+      await clock.advance(const Duration(seconds: 4));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bridge.calls, hasLength(1));
+
+      await clock.advance(const Duration(seconds: 1));
+      await _waitUntil(() async {
+        final c = await campaignRepo.findById(created.campaign.id!);
+        return c?.status == CampaignStatus.completed;
+      });
+      expect(bridge.calls, hasLength(2));
+
+      final finalCampaign = await campaignRepo.findById(created.campaign.id!);
+      expect(finalCampaign?.status, CampaignStatus.completed);
+      expect(bridge.foregroundEvents.first, 'start');
+      expect(bridge.foregroundEvents.last, 'stop');
+    },
+  );
+
+  test(
+    '30s timeout sets failed/TIMEOUT, late sent corrects to sent, delivered upgrades, duplicates ignored',
+    () async {
+      final contacts = await seedContacts(2);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Timeout & Late',
+        contacts: contacts,
+        messageBodies: const ['Hi {name}'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 1000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      bridge.onSend = (call) async {
+        // First message silently drops broadcast to trigger 30s timeout; second sends immediately.
+        if (call.logId == 2) {
+          bridge.emitEvent(
+            SmsDispatchEvent(
+              logId: call.logId,
+              attemptId: call.attemptId,
+              status: SmsEventStatus.sent,
+            ),
+          );
+        }
+      };
+
+      await engine.startCampaign(created.campaign.id!);
+      await _waitUntil(() => bridge.calls.length == 1);
+      expect(bridge.calls, hasLength(1));
+
+      await clock.advance(const Duration(seconds: 30));
+      await _waitUntil(() async {
+        final log = await sendLogRepo.findById(bridge.calls.first.logId);
+        return log?.status == SendLogStatus.failed;
+      });
+
+      final timedOutLog = await sendLogRepo.findById(bridge.calls.first.logId);
+      final timedOutAttempt = await sendAttemptRepo.findById(
+        bridge.calls.first.attemptId,
+      );
+      expect(timedOutLog?.status, SendLogStatus.failed);
+      expect(timedOutLog?.errorCode, SmsErrorCode.timeout);
+      expect(timedOutAttempt?.result, SendAttemptResult.failed);
+      expect(timedOutAttempt?.errorCode, SmsErrorCode.timeout);
+
+      // Advance throttle so second message dispatches.
+      await _waitUntil(() => clock.recordedDelays.isNotEmpty);
+      await clock.advance(const Duration(milliseconds: 2500));
+      await _waitUntil(() => bridge.calls.length == 2);
+      expect(bridge.calls, hasLength(2));
+
+      // Late `sent` event arrives for first attempt -> upgrades TIMEOUT to sent.
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.sent,
+        ),
+      );
+      await _waitUntil(() async {
+        final log = await sendLogRepo.findById(bridge.calls.first.logId);
+        return log?.status == SendLogStatus.sent;
+      });
+
+      final correctedLog = await sendLogRepo.findById(bridge.calls.first.logId);
+      expect(correctedLog?.status, SendLogStatus.sent);
+      expect(correctedLog?.errorCode, isNull);
+
+      // `delivered` upgrades `sent` -> `delivered`, and duplicate/stale `failed` is ignored.
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.delivered,
+        ),
+      );
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.failed,
+          errorCode: SmsErrorCode.genericFailure,
+        ),
+      );
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.sent,
+        ),
+      );
+      await _waitUntil(() async {
+        final log = await sendLogRepo.findById(bridge.calls.first.logId);
+        return log?.status == SendLogStatus.delivered;
+      });
+
+      final deliveredLog = await sendLogRepo.findById(bridge.calls.first.logId);
+      expect(deliveredLog?.status, SendLogStatus.delivered);
+      expect(bridge.calls, hasLength(2));
+    },
+  );
+
+  test(
+    'pause waits for in-flight SMS, resume sends remaining without duplicates, cancel marks pending cancelled',
+    () async {
+      final contacts = await seedContacts(3);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Pause & Cancel',
+        contacts: contacts,
+        messageBodies: const ['Hello {name}'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 3000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      final firstInFlight = Completer<void>();
+      bridge.onSend = (call) async {
+        if (call.logId == 1) {
+          firstInFlight.complete();
+        } else {
+          bridge.emitEvent(
+            SmsDispatchEvent(
+              logId: call.logId,
+              attemptId: call.attemptId,
+              status: SmsEventStatus.sent,
+            ),
+          );
+        }
+      };
+
+      await engine.startCampaign(created.campaign.id!);
+      await firstInFlight.future;
+
+      final pauseFuture = engine.pause();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Pause must wait for in-flight log 1.
+      var campaignWhileInFlight = await campaignRepo.findById(
+        created.campaign.id!,
+      );
+      expect(campaignWhileInFlight?.status, CampaignStatus.running);
+
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.sent,
+        ),
+      );
+      await pauseFuture;
+
+      expect(bridge.calls, hasLength(1));
+      final pausedCampaign = await campaignRepo.findById(created.campaign.id!);
+      expect(pausedCampaign?.status, CampaignStatus.paused);
+
+      // Resume sends log 2, then cancel stops during throttle before log 3.
+      await engine.resumeCampaign(created.campaign.id!);
+      await _waitUntil(() => bridge.calls.length == 2);
+      await _waitUntil(() async {
+        final log2 = await sendLogRepo.findById(bridge.calls[1].logId);
+        return log2?.status == SendLogStatus.sent;
+      });
+
+      await engine.cancelCampaign(created.campaign.id!);
+      final cancelledCampaign = await campaignRepo.findById(
+        created.campaign.id!,
+      );
+      expect(cancelledCampaign?.status, CampaignStatus.cancelled);
+
+      final logs = await sendLogRepo.findByCampaign(created.campaign.id!);
+      expect(logs[0].status, SendLogStatus.sent);
+      expect(logs[1].status, SendLogStatus.sent);
+      expect(logs[2].status, SendLogStatus.cancelled);
+      expect(bridge.calls.map((c) => c.logId).toList(), [1, 2]);
+    },
+  );
+
+  test(
+    'enforces single running campaign and pauses cleanly when permissions revoked or SIM removed',
+    () async {
+      final contacts = await seedContacts(2);
+      final c1 = await campaignRepo.createCampaignWithQueue(
+        title: 'First',
+        contacts: contacts,
+        messageBodies: const ['Msg'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 1000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final c2 = await campaignRepo.createCampaignWithQueue(
+        title: 'Second',
+        contacts: contacts,
+        messageBodies: const ['Msg'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 1000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      await engine.startCampaign(c1.campaign.id!);
+      await _waitUntil(() => bridge.calls.length == 1);
+
+      await expectLater(
+        () => engine.startCampaign(c2.campaign.id!),
+        throwsA(isA<AppValidationException>()),
+      );
+
+      // Complete log 1 and remove SIM before log 2 dispatches.
+      bridge.sims = const [];
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.first.logId,
+          attemptId: bridge.calls.first.attemptId,
+          status: SmsEventStatus.sent,
+        ),
+      );
+      await _waitUntil(() => clock.recordedDelays.isNotEmpty);
+      await clock.advance(const Duration(milliseconds: 2500));
+      await _waitUntil(
+        () =>
+            engine.state.status == CampaignStatus.paused &&
+            engine.state.pauseReason == QueuePauseReason.simUnavailable,
+      );
+
+      expect(engine.state.status, CampaignStatus.paused);
+      expect(engine.state.pauseReason, QueuePauseReason.simUnavailable);
+      expect(bridge.calls, hasLength(1));
+
+      // Restore SIM, revoke permission, and try resuming.
+      bridge.sims = const [
+        SimInfo(
+          subscriptionId: 1,
+          slotIndex: 0,
+          carrierName: 'Ethio',
+          displayName: 'SIM 1',
+        ),
+      ];
+      permissionGateway.current = const SmsPermissionStatus(
+        sendSmsGranted: false,
+        phoneStateGranted: true,
+        permanentlyDenied: false,
+      );
+
+      await engine.resumeCampaign(c1.campaign.id!);
+      await _waitUntil(
+        () =>
+            engine.state.status == CampaignStatus.paused &&
+            engine.state.pauseReason == QueuePauseReason.permissionRevoked,
+      );
+
+      expect(engine.state.status, CampaignStatus.paused);
+      expect(engine.state.pauseReason, QueuePauseReason.permissionRevoked);
+      expect(bridge.calls, hasLength(1));
+    },
+  );
+}

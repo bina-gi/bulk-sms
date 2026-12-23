@@ -1,4 +1,7 @@
 import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/core/native/sms_bridge.dart';
+import 'package:bulk_sms/features/campaigns/models/campaign.dart';
+import 'package:bulk_sms/features/campaigns/models/send_attempt.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
 import 'package:bulk_sms/features/campaigns/models/sms_error_code.dart';
 
@@ -194,6 +197,270 @@ class SendLogRepository {
         where: 'campaign_id = ? AND status = ?',
         whereArgs: [campaignId, SendLogStatus.pending.dbValue],
       );
+    });
+  }
+
+  /// Atomically cancels all remaining `pending` rows in [campaignId] and marks
+  /// the campaign `cancelled`.
+  Future<void> cancelCampaignAtomically(int campaignId) {
+    return guardDbCall('cancel campaign atomically', () async {
+      final db = await _appDatabase.database;
+      await db.transaction((txn) async {
+        await txn.update(
+          'send_logs',
+          {'status': SendLogStatus.cancelled.dbValue},
+          where: 'campaign_id = ? AND status = ?',
+          whereArgs: [campaignId, SendLogStatus.pending.dbValue],
+        );
+        await txn.update(
+          'campaigns',
+          {'status': CampaignStatus.cancelled.dbValue},
+          where: 'id = ?',
+          whereArgs: [campaignId],
+        );
+      });
+    });
+  }
+
+  /// Atomically transitions [logId] from `pending` to `sending` and inserts a
+  /// new `pending` [SendAttempt] BEFORE invoking native `sendSms`.
+  ///
+  /// Returns `null` if [logId] was no longer `pending` (preventing duplicate
+  /// dispatch).
+  Future<SendAttempt?> claimPendingForSending(
+    int logId, {
+    required int simSubscriptionId,
+    required int simSlotIndex,
+    required int dispatchedAt,
+  }) {
+    return guardDbCall('claim pending log for sending', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        final updated = await txn.update(
+          'send_logs',
+          {
+            'status': SendLogStatus.sending.dbValue,
+            'error_code': null,
+            'sim_subscription_id': simSubscriptionId,
+            'sim_slot_index': simSlotIndex,
+          },
+          where: 'id = ? AND status = ?',
+          whereArgs: [logId, SendLogStatus.pending.dbValue],
+        );
+        if (updated == 0) {
+          return null;
+        }
+        final attempt = SendAttempt(
+          logId: logId,
+          dispatchedAt: dispatchedAt,
+          subscriptionId: simSubscriptionId,
+          result: SendAttemptResult.pending,
+        );
+        final attemptId = await txn.insert('send_attempts', attempt.toMap());
+        return attempt.copyWith(id: attemptId);
+      });
+    });
+  }
+
+  /// Marks an attempt/log as `failed` with `TIMEOUT` ONLY if the attempt is
+  /// still `pending` at the moment the 30-second timeout fires.
+  Future<bool> markAttemptTimedOutIfPending({
+    required int logId,
+    required int attemptId,
+    required int finishedAt,
+  }) {
+    return guardDbCall('mark attempt timed out', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        final attemptRows = await txn.query(
+          'send_attempts',
+          where: 'id = ? AND log_id = ?',
+          whereArgs: [attemptId, logId],
+          limit: 1,
+        );
+        if (attemptRows.isEmpty) {
+          return false;
+        }
+        final attempt = SendAttempt.fromMap(attemptRows.first);
+        if (attempt.result != SendAttemptResult.pending) {
+          return false;
+        }
+
+        await txn.update(
+          'send_attempts',
+          {
+            'result': SendAttemptResult.failed.dbValue,
+            'error_code': SmsErrorCode.timeout.dbValue,
+            'finished_at': finishedAt,
+          },
+          where: 'id = ?',
+          whereArgs: [attemptId],
+        );
+
+        await txn.update(
+          'send_logs',
+          {
+            'status': SendLogStatus.failed.dbValue,
+            'error_code': SmsErrorCode.timeout.dbValue,
+            'sent_at': finishedAt,
+          },
+          where: 'id = ? AND status = ?',
+          whereArgs: [logId, SendLogStatus.sending.dbValue],
+        );
+        return true;
+      });
+    });
+  }
+
+  /// Idempotently reconciles a native `sent`, `delivered`, or `failed` event
+  /// against both `send_attempts` and `send_logs`.
+  ///
+  /// Allows a late `sent` to correct `failed/TIMEOUT` -> `sent`, and `delivered`
+  /// to upgrade `sent` -> `delivered`, while ignoring duplicates or stale attempts.
+  Future<bool> applyNativeEvent({
+    required int logId,
+    required int attemptId,
+    required SmsEventStatus status,
+    SmsErrorCode? errorCode,
+    required int finishedAt,
+  }) {
+    return guardDbCall('apply native SMS event', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        final attemptRows = await txn.query(
+          'send_attempts',
+          where: 'id = ? AND log_id = ?',
+          whereArgs: [attemptId, logId],
+          limit: 1,
+        );
+        if (attemptRows.isEmpty) {
+          return false;
+        }
+        final attempt = SendAttempt.fromMap(attemptRows.first);
+
+        final latestRows = await txn.query(
+          'send_attempts',
+          columns: ['id'],
+          where: 'log_id = ?',
+          whereArgs: [logId],
+          orderBy: 'id DESC',
+          limit: 1,
+        );
+        final isLatestAttempt =
+            latestRows.isNotEmpty &&
+            (latestRows.first['id'] as int) == attemptId;
+
+        final isTimedOutFailure =
+            attempt.result == SendAttemptResult.failed &&
+            attempt.errorCode == SmsErrorCode.timeout;
+
+        switch (status) {
+          case SmsEventStatus.sent:
+            if (attempt.result != SendAttemptResult.pending &&
+                !isTimedOutFailure) {
+              return false;
+            }
+            await txn.update(
+              'send_attempts',
+              {
+                'result': SendAttemptResult.sent.dbValue,
+                'error_code': null,
+                'finished_at': finishedAt,
+              },
+              where: 'id = ?',
+              whereArgs: [attemptId],
+            );
+            if (isLatestAttempt) {
+              await txn.rawUpdate(
+                '''
+                UPDATE send_logs
+                SET status = ?,
+                    error_code = NULL,
+                    sent_at = COALESCE(sent_at, ?)
+                WHERE id = ?
+                  AND (status = ? OR (status = ? AND error_code = ?))
+                ''',
+                [
+                  SendLogStatus.sent.dbValue,
+                  finishedAt,
+                  logId,
+                  SendLogStatus.sending.dbValue,
+                  SendLogStatus.failed.dbValue,
+                  SmsErrorCode.timeout.dbValue,
+                ],
+              );
+            }
+            return true;
+
+          case SmsEventStatus.delivered:
+            if (attempt.result != SendAttemptResult.pending &&
+                attempt.result != SendAttemptResult.sent &&
+                !isTimedOutFailure) {
+              return false;
+            }
+            await txn.update(
+              'send_attempts',
+              {
+                'result': SendAttemptResult.delivered.dbValue,
+                'error_code': null,
+                'finished_at': attempt.finishedAt ?? finishedAt,
+              },
+              where: 'id = ?',
+              whereArgs: [attemptId],
+            );
+            if (isLatestAttempt) {
+              await txn.rawUpdate(
+                '''
+                UPDATE send_logs
+                SET status = ?,
+                    error_code = NULL,
+                    sent_at = COALESCE(sent_at, ?)
+                WHERE id = ?
+                  AND (status IN (?, ?) OR (status = ? AND error_code = ?))
+                ''',
+                [
+                  SendLogStatus.delivered.dbValue,
+                  finishedAt,
+                  logId,
+                  SendLogStatus.sending.dbValue,
+                  SendLogStatus.sent.dbValue,
+                  SendLogStatus.failed.dbValue,
+                  SmsErrorCode.timeout.dbValue,
+                ],
+              );
+            }
+            return true;
+
+          case SmsEventStatus.failed:
+            if (attempt.result != SendAttemptResult.pending) {
+              return false;
+            }
+            final resolvedError = errorCode ?? SmsErrorCode.genericFailure;
+            await txn.update(
+              'send_attempts',
+              {
+                'result': SendAttemptResult.failed.dbValue,
+                'error_code': resolvedError.dbValue,
+                'finished_at': finishedAt,
+              },
+              where: 'id = ?',
+              whereArgs: [attemptId],
+            );
+            if (isLatestAttempt) {
+              await txn.update(
+                'send_logs',
+                {
+                  'status': SendLogStatus.failed.dbValue,
+                  'error_code': resolvedError.dbValue,
+                  'sent_at': finishedAt,
+                },
+                where: 'id = ? AND status = ?',
+                whereArgs: [logId, SendLogStatus.sending.dbValue],
+              );
+            }
+            return true;
+        }
+      });
     });
   }
 
