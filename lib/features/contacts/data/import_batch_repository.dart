@@ -2,6 +2,32 @@ import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
 import 'package:sqflite/sqflite.dart';
 
+/// Query-aggregated delivery statistics for a single [ImportBatch], including
+/// archived contacts so historical batch stats remain accurate.
+class BatchDeliverySummary {
+  /// Creates a [BatchDeliverySummary].
+  const BatchDeliverySummary({
+    required this.batch,
+    required this.activeContactCount,
+    required this.sentCount,
+    required this.successfulCount,
+  });
+
+  /// Persisted import batch record.
+  final ImportBatch batch;
+
+  /// Number of currently active (non-archived) contacts in this batch.
+  final int activeContactCount;
+
+  /// Total attempted SMS count (`sending`, `sent`, `delivered`, `failed`) across
+  /// all contacts imported in this batch (including archived contacts).
+  final int sentCount;
+
+  /// Total successful SMS count (`sent` or `delivered`) across all contacts
+  /// imported in this batch (including archived contacts).
+  final int successfulCount;
+}
+
 /// Repository for [ImportBatch] records and batch-level delivery statistics.
 class ImportBatchRepository {
   /// Creates an [ImportBatchRepository].
@@ -136,6 +162,46 @@ class ImportBatchRepository {
         sentCount: (row['sent_count'] as int?) ?? 0,
         successfulCount: (row['successful_count'] as int?) ?? 0,
       );
+    });
+  }
+
+  /// Queries all import batches (even if all contacts were later archived) with
+  /// active contact count plus live `sent` and `successful` counts from
+  /// `send_logs`.
+  Future<List<BatchDeliverySummary>> getAllBatchStatistics() {
+    return guardDbCall('list all import batch delivery statistics', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery('''
+        SELECT
+          ib.*,
+          COUNT(DISTINCT CASE
+            WHEN c.id IS NOT NULL AND c.deleted_at IS NULL THEN c.id
+          END) AS active_contact_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sending', 'sent', 'delivered', 'failed') THEN 1
+            ELSE 0
+          END), 0) AS sent_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sent', 'delivered') THEN 1
+            ELSE 0
+          END), 0) AS successful_count
+        FROM import_batches ib
+        LEFT JOIN contacts c ON c.import_batch_id = ib.id
+        LEFT JOIN send_logs sl ON sl.contact_id = c.id
+        GROUP BY ib.id
+        ORDER BY ib.created_at DESC, ib.id DESC
+        ''');
+
+      return rows
+          .map(
+            (row) => BatchDeliverySummary(
+              batch: ImportBatch.fromMap(row),
+              activeContactCount: (row['active_contact_count'] as int?) ?? 0,
+              sentCount: (row['sent_count'] as int?) ?? 0,
+              successfulCount: (row['successful_count'] as int?) ?? 0,
+            ),
+          )
+          .toList(growable: false);
     });
   }
 }

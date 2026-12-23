@@ -218,4 +218,93 @@ void main() {
     expect(updated.name, 'One Updated');
     expect(updated.groupTag, 'Team');
   });
+
+  test(
+    'getAllBatchStatistics queries sent and successful counts including fully archived batches',
+    () async {
+      final batch = await batchRepo.insert(
+        const ImportBatch(
+          fileName: 'archived_promo.csv',
+          fileType: ImportFileType.csv,
+          importedCount: 2,
+          createdAt: 100,
+        ),
+      );
+      final c1 = await contactRepo.insert(
+        Contact(
+          importBatchId: batch.id,
+          name: 'A',
+          phoneNumber: '+251911000010',
+          createdAt: 10,
+        ),
+      );
+      final c2 = await contactRepo.insert(
+        Contact(
+          importBatchId: batch.id,
+          name: 'B',
+          phoneNumber: '+251911000011',
+          createdAt: 11,
+        ),
+      );
+
+      final camp = await campaignRepo.createWithMessages(
+        const Campaign(
+          title: 'Batch Check',
+          simMode: SimMode.single,
+          simSubscriptionId: 1,
+          createdAt: 200,
+        ),
+        const [CampaignMessage(campaignId: 0, sequenceOrder: 1, body: 'Hi')],
+      );
+      final msgId = camp.messages.first.id!;
+      await logRepo.insertAll([
+        SendLog(
+          campaignId: camp.campaign.id!,
+          contactId: c1.id!,
+          messageId: msgId,
+          phoneSnapshot: c1.phoneNumber,
+          status: SendLogStatus.sent,
+        ),
+        SendLog(
+          campaignId: camp.campaign.id!,
+          contactId: c1.id!,
+          messageId: msgId,
+          phoneSnapshot: c1.phoneNumber,
+          status: SendLogStatus.failed,
+          errorCode: SmsErrorCode.noService,
+        ),
+        SendLog(
+          campaignId: camp.campaign.id!,
+          contactId: c2.id!,
+          messageId: msgId,
+          phoneSnapshot: c2.phoneNumber,
+          status: SendLogStatus.delivered,
+        ),
+        SendLog(
+          campaignId: camp.campaign.id!,
+          contactId: c2.id!,
+          messageId: msgId,
+          phoneSnapshot: c2.phoneNumber,
+          status: SendLogStatus.cancelled,
+        ),
+      ]);
+
+      // Archive BOTH contacts in the batch.
+      await contactRepo.archive(c1.id!, deletedAtMs: 500);
+      await contactRepo.archive(c2.id!, deletedAtMs: 501);
+
+      final summaries = await batchRepo.getAllBatchStatistics();
+      expect(summaries, hasLength(1));
+      expect(summaries.single.batch.fileName, 'archived_promo.csv');
+      expect(summaries.single.activeContactCount, 0);
+      // 3 attempted (sent + failed + delivered), cancelled excluded; 2 successful (sent + delivered).
+      expect(summaries.single.sentCount, 3);
+      expect(summaries.single.successfulCount, 2);
+
+      // Per-contact queries still reflect archived contact's logs too.
+      final c1Counts = await contactRepo.getDeliveryCounts(c1.id!);
+      expect(c1Counts.sentCount, 2);
+      expect(c1Counts.successfulCount, 1);
+    },
+  );
 }
