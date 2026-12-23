@@ -287,6 +287,48 @@ class QueueEngine {
   /// Resumes a `paused` campaign from its remaining `pending` rows.
   Future<void> resumeCampaign(int campaignId) => startCampaign(campaignId);
 
+  /// Manually retries specific failed [logIds] in [campaignId] (optionally
+  /// switching to [overrideSubscriptionId]/[overrideSlotIndex]), then starts
+  /// the campaign through the standard queue loop (enforcing permissions, SIM
+  /// checks, throttling, and the daily limit).
+  Future<void> retryFailedLogs({
+    required int campaignId,
+    required List<int> logIds,
+    int? overrideSubscriptionId,
+    int? overrideSlotIndex,
+  }) async {
+    _ensureNotDisposed();
+    if (_loopDone != null) {
+      throw const AppValidationException(
+        'Another campaign is already running.',
+      );
+    }
+    if (logIds.isEmpty) {
+      throw const AppValidationException(
+        'Select at least one failed message to retry.',
+      );
+    }
+    if (await _campaignRepo.hasRunningCampaign(excludeCampaignId: campaignId)) {
+      throw const AppValidationException(
+        'Another campaign is already running.',
+      );
+    }
+
+    final requeued = await _sendLogRepo.requeueFailedLogsForRetry(
+      campaignId: campaignId,
+      logIds: logIds,
+      overrideSubscriptionId: overrideSubscriptionId,
+      overrideSlotIndex: overrideSlotIndex,
+    );
+    if (requeued == 0) {
+      throw const AppValidationException(
+        'No failed messages matched for retry.',
+      );
+    }
+
+    await startCampaign(campaignId);
+  }
+
   /// Requests pause after any current in-flight SMS finishes, then returns once
   /// the engine has stopped and released the foreground service.
   Future<void> pause() async {
