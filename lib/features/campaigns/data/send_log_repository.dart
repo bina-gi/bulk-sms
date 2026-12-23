@@ -52,6 +52,25 @@ class CampaignLogCounts {
       Object.hash(total, pending, sending, successful, failed, cancelled);
 }
 
+/// Summary of a campaign recovered from `running` state on app launch.
+class RecoveredCampaign {
+  /// Creates a [RecoveredCampaign].
+  const RecoveredCampaign({
+    required this.campaign,
+    required this.interruptedCount,
+    required this.pendingCount,
+  });
+
+  /// Recovered campaign (already transitioned to [CampaignStatus.paused]).
+  final Campaign campaign;
+
+  /// Number of `sending` rows converted to `failed` with `INTERRUPTED`.
+  final int interruptedCount;
+
+  /// Number of `pending` rows waiting for explicit Resume or Cancel.
+  final int pendingCount;
+}
+
 /// Repository for [SendLog] dispatch queue and delivery rows.
 class SendLogRepository {
   /// Creates a [SendLogRepository].
@@ -218,6 +237,105 @@ class SendLogRepository {
           where: 'id = ?',
           whereArgs: [campaignId],
         );
+      });
+    });
+  }
+
+  /// Recovers any campaigns left `running` and any `sending`/`pending` rows
+  /// interrupted by app swipe-away or crash (`SPEC 4.2`, `DECISIONS.md #1, #6`).
+  ///
+  /// - Any `send_logs` stuck in `sending` -> `failed` (`INTERRUPTED`)
+  /// - Any `send_attempts` stuck in `pending` -> `failed` (`INTERRUPTED`)
+  /// - Any `campaigns` in `running` -> `paused`
+  Future<List<RecoveredCampaign>> recoverInterruptedOnLaunch({
+    required int recoveredAt,
+  }) {
+    return guardDbCall('recover interrupted campaigns on launch', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        final sendingCountsRows = await txn.rawQuery(
+          '''
+          SELECT campaign_id, COUNT(*) AS interrupted_count
+          FROM send_logs
+          WHERE status = ?
+          GROUP BY campaign_id
+          ''',
+          [SendLogStatus.sending.dbValue],
+        );
+        final interruptedByCampaign = <int, int>{
+          for (final row in sendingCountsRows)
+            row['campaign_id']! as int: (row['interrupted_count'] as int?) ?? 0,
+        };
+
+        await txn.rawUpdate(
+          '''
+          UPDATE send_logs
+          SET status = ?,
+              error_code = ?,
+              sent_at = COALESCE(sent_at, ?)
+          WHERE status = ?
+          ''',
+          [
+            SendLogStatus.failed.dbValue,
+            SmsErrorCode.interrupted.dbValue,
+            recoveredAt,
+            SendLogStatus.sending.dbValue,
+          ],
+        );
+
+        await txn.update(
+          'send_attempts',
+          {
+            'result': SendAttemptResult.failed.dbValue,
+            'error_code': SmsErrorCode.interrupted.dbValue,
+            'finished_at': recoveredAt,
+          },
+          where: 'result = ?',
+          whereArgs: [SendAttemptResult.pending.dbValue],
+        );
+
+        final runningRows = await txn.query(
+          'campaigns',
+          where: 'status = ?',
+          whereArgs: [CampaignStatus.running.dbValue],
+          orderBy: 'created_at DESC, id DESC',
+        );
+        if (runningRows.isEmpty) {
+          return const [];
+        }
+
+        await txn.update(
+          'campaigns',
+          {'status': CampaignStatus.paused.dbValue},
+          where: 'status = ?',
+          whereArgs: [CampaignStatus.running.dbValue],
+        );
+
+        final recovered = <RecoveredCampaign>[];
+        for (final row in runningRows) {
+          final campaign = Campaign.fromMap(
+            row,
+          ).copyWith(status: CampaignStatus.paused);
+          final pendingRows = await txn.rawQuery(
+            '''
+            SELECT COUNT(*) AS pending_count
+            FROM send_logs
+            WHERE campaign_id = ? AND status = ?
+            ''',
+            [campaign.id, SendLogStatus.pending.dbValue],
+          );
+          final pendingCount =
+              (pendingRows.first['pending_count'] as int?) ?? 0;
+          recovered.add(
+            RecoveredCampaign(
+              campaign: campaign,
+              interruptedCount: interruptedByCampaign[campaign.id!] ?? 0,
+              pendingCount: pendingCount,
+            ),
+          );
+        }
+
+        return recovered;
       });
     });
   }

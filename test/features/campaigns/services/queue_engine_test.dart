@@ -249,6 +249,7 @@ void main() {
     engine = QueueEngine(
       campaignRepository: campaignRepo,
       sendLogRepository: sendLogRepo,
+      sendAttemptRepository: sendAttemptRepo,
       bridge: bridge,
       permissionService: SmsPermissionService(permissionGateway),
       clock: clock,
@@ -261,16 +262,17 @@ void main() {
     await db.close();
   });
 
-  Future<List<Contact>> seedContacts(int count) async {
+  Future<List<Contact>> seedContacts(int count, {int startIndex = 0}) async {
     final saved = <Contact>[];
     for (var i = 0; i < count; i++) {
-      final numSuffix = (1000000 + i).toString().padLeft(8, '0');
+      final index = startIndex + i;
+      final numSuffix = (1000000 + index).toString().padLeft(8, '0');
       saved.add(
         await contactRepo.insert(
           Contact(
-            name: 'User $i',
+            name: 'User $index',
             phoneNumber: '+2519$numSuffix',
-            createdAt: 1000 + i,
+            createdAt: 1000 + index,
           ),
         ),
       );
@@ -625,6 +627,186 @@ void main() {
       expect(engine.state.status, CampaignStatus.paused);
       expect(engine.state.pauseReason, QueuePauseReason.permissionRevoked);
       expect(bridge.calls, hasLength(1));
+    },
+  );
+
+  test(
+    'enforces 100 attempts per local day (retries included) and resets at local midnight',
+    () async {
+      final seedLogContact = await seedContacts(1);
+      final dummyCampaign = await campaignRepo.createCampaignWithQueue(
+        title: 'Earlier Today',
+        contacts: seedLogContact,
+        messageBodies: const ['Setup'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 0,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final dummyLog = (await sendLogRepo.findByCampaign(
+        dummyCampaign.campaign.id!,
+      )).first;
+
+      // Mark dummy log failed so it never runs again, and record 99 failed/retried attempts today.
+      await sendLogRepo.updateStatus(
+        dummyLog.id!,
+        status: SendLogStatus.failed,
+        errorCode: SmsErrorCode.noService,
+        sentAt: clock.now().millisecondsSinceEpoch,
+      );
+      final todayAt10 = DateTime(2026, 6, 1, 10, 0);
+      clock.setNow(todayAt10);
+      for (var i = 0; i < 99; i++) {
+        await sendAttemptRepo.insert(
+          SendAttempt(
+            logId: dummyLog.id!,
+            dispatchedAt: todayAt10
+                .add(Duration(seconds: i))
+                .millisecondsSinceEpoch,
+            subscriptionId: 1,
+            finishedAt: todayAt10
+                .add(Duration(seconds: i))
+                .millisecondsSinceEpoch,
+            result: SendAttemptResult.failed,
+            errorCode: SmsErrorCode.noService,
+          ),
+        );
+      }
+
+      // Queue 2 more contacts -> #1 (100th today) sends; #2 (101st) pauses at daily limit.
+      final targetContacts = await seedContacts(2, startIndex: 1);
+      final campaign = await campaignRepo.createCampaignWithQueue(
+        title: 'Daily Cap Campaign',
+        contacts: targetContacts,
+        messageBodies: const ['Quota check'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 0,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+
+      bridge.onSend = (call) async {
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+
+      await engine.startCampaign(campaign.campaign.id!);
+      await _waitUntil(() => bridge.calls.length == 1);
+      await _waitUntil(() => clock.recordedDelays.isNotEmpty);
+      await clock.advance(const Duration(milliseconds: 2500));
+      await _waitUntil(
+        () =>
+            engine.state.status == CampaignStatus.paused &&
+            engine.state.pauseReason == QueuePauseReason.dailyLimitReached,
+      );
+
+      expect(bridge.calls, hasLength(1));
+      expect(await engine.getAttemptsTodayCount(), 100);
+      expect(
+        engine.state.pauseMessage,
+        contains('Daily limit of 100 SMS attempts'),
+      );
+
+      final beforeMidnightLogs = await sendLogRepo.findByCampaign(
+        campaign.campaign.id!,
+      );
+      expect(beforeMidnightLogs[0].status, SendLogStatus.sent);
+      expect(beforeMidnightLogs[1].status, SendLogStatus.pending);
+
+      // Advance across local midnight -> daily count resets to 0 and remaining row dispatches.
+      clock.setNow(DateTime(2026, 6, 2, 0, 1));
+      expect(await engine.getAttemptsTodayCount(), 0);
+
+      await engine.resumeCampaign(campaign.campaign.id!);
+      await _waitUntil(() => engine.state.status == CampaignStatus.completed);
+
+      expect(bridge.calls, hasLength(2));
+      final afterMidnightLogs = await sendLogRepo.findByCampaign(
+        campaign.campaign.id!,
+      );
+      expect(afterMidnightLogs[0].status, SendLogStatus.sent);
+      expect(afterMidnightLogs[1].status, SendLogStatus.sent);
+    },
+  );
+
+  test(
+    'recoverOnLaunch marks sending as INTERRUPTED, pauses running campaigns, and prevents resend on resume',
+    () async {
+      final contacts = await seedContacts(3);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Interrupted Batch',
+        contacts: contacts,
+        messageBodies: const ['Hello {name}'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 0,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final campaignId = created.campaign.id!;
+      final logs = await sendLogRepo.findByCampaign(campaignId);
+
+      // Simulate row 0 already sent, row 1 interrupted mid-send, row 2 still pending.
+      await sendLogRepo.updateStatus(
+        logs[0].id!,
+        status: SendLogStatus.sent,
+        sentAt: clock.now().millisecondsSinceEpoch,
+      );
+      final interruptedAttempt = await sendLogRepo.claimPendingForSending(
+        logs[1].id!,
+        simSubscriptionId: 1,
+        simSlotIndex: 0,
+        dispatchedAt: clock.now().millisecondsSinceEpoch,
+      );
+      await campaignRepo.updateStatus(campaignId, CampaignStatus.running);
+
+      final recovered = await engine.recoverOnLaunch();
+      expect(recovered, hasLength(1));
+      expect(recovered.first.campaign.id, campaignId);
+      expect(recovered.first.campaign.status, CampaignStatus.paused);
+      expect(recovered.first.interruptedCount, 1);
+      expect(recovered.first.pendingCount, 1);
+
+      final recoveredLogs = await sendLogRepo.findByCampaign(campaignId);
+      expect(recoveredLogs[0].status, SendLogStatus.sent);
+      expect(recoveredLogs[1].status, SendLogStatus.failed);
+      expect(recoveredLogs[1].errorCode, SmsErrorCode.interrupted);
+      expect(recoveredLogs[2].status, SendLogStatus.pending);
+
+      final recoveredAttempt = await sendAttemptRepo.findById(
+        interruptedAttempt!.id!,
+      );
+      expect(recoveredAttempt?.result, SendAttemptResult.failed);
+      expect(recoveredAttempt?.errorCode, SmsErrorCode.interrupted);
+
+      // Second launch check is a no-op.
+      expect(await engine.recoverOnLaunch(), isEmpty);
+
+      // Resuming after recovery dispatches ONLY row 2 (never resends row 0 or INTERRUPTED row 1).
+      bridge.onSend = (call) async {
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+      await engine.resumeCampaign(campaignId);
+      await _waitUntil(() => engine.state.status == CampaignStatus.completed);
+
+      expect(bridge.calls, hasLength(1));
+      expect(bridge.calls.single.logId, logs[2].id);
+
+      final finalLogs = await sendLogRepo.findByCampaign(campaignId);
+      expect(finalLogs[0].status, SendLogStatus.sent);
+      expect(finalLogs[1].status, SendLogStatus.failed);
+      expect(finalLogs[1].errorCode, SmsErrorCode.interrupted);
+      expect(finalLogs[2].status, SendLogStatus.sent);
     },
   );
 }

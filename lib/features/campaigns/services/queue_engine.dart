@@ -5,6 +5,7 @@ import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/utils/sms_segment_counter.dart';
 import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
+import 'package:bulk_sms/features/campaigns/data/send_attempt_repository.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
@@ -159,18 +160,19 @@ class QueueEngine {
   QueueEngine({
     required CampaignRepository campaignRepository,
     required SendLogRepository sendLogRepository,
+    required SendAttemptRepository sendAttemptRepository,
     required SmsBridge bridge,
     required SmsPermissionService permissionService,
     QueueClock? clock,
     this.sendTimeout = const Duration(seconds: 30),
     this.minMsPerSegment = 2500,
+    this.dailySendLimit = 100,
   }) : _campaignRepo = campaignRepository,
        _sendLogRepo = sendLogRepository,
+       _sendAttemptRepo = sendAttemptRepository,
        _bridge = bridge,
        _permissionService = permissionService,
-       _clock = clock ?? const SystemQueueClock() {
-    _eventSub = _bridge.events.listen(_onNativeEvent);
-  }
+       _clock = clock ?? const SystemQueueClock();
 
   /// Default timeout waiting for Android `sentIntent` (`SPEC 5.3`).
   final Duration sendTimeout;
@@ -178,8 +180,12 @@ class QueueEngine {
   /// Minimum milliseconds per segment (`2500 ms` keeps throughput <= 24 seg/min).
   final int minMsPerSegment;
 
+  /// Maximum SMS send attempts per local calendar day (`DECISIONS.md #2`).
+  final int dailySendLimit;
+
   final CampaignRepository _campaignRepo;
   final SendLogRepository _sendLogRepo;
+  final SendAttemptRepository _sendAttemptRepo;
   final SmsBridge _bridge;
   final SmsPermissionService _permissionService;
   final QueueClock _clock;
@@ -205,6 +211,35 @@ class QueueEngine {
 
   /// Broadcast stream of state snapshots for UI/controller subscribers.
   Stream<QueueEngineState> get stateStream => _stateController.stream;
+
+  /// Recovers any campaigns/logs interrupted by swipe-away or crash on launch.
+  ///
+  /// Any `sending` rows become `failed` (`INTERRUPTED`), and `running`
+  /// campaigns become `paused` so the UI can prompt for Resume or Cancel.
+  Future<List<RecoveredCampaign>> recoverOnLaunch() {
+    _ensureNotDisposed();
+    return _sendLogRepo.recoverInterruptedOnLaunch(
+      recoveredAt: _clock.now().millisecondsSinceEpoch,
+    );
+  }
+
+  /// Returns how many send attempts have been dispatched in the current local
+  /// calendar day.
+  Future<int> getAttemptsTodayCount() {
+    final (startMs, endMs) = localDayWindowMs(_clock.now());
+    return _sendAttemptRepo.countDispatchedBetween(startMs, endMs);
+  }
+
+  /// Computes `[startMs, endMs)` for the local calendar day of [reference].
+  static (int startMs, int endMs) localDayWindowMs(DateTime reference) {
+    final local = reference.toLocal();
+    final dayStart = DateTime(local.year, local.month, local.day);
+    final nextDayStart = DateTime(local.year, local.month, local.day + 1);
+    return (
+      dayStart.millisecondsSinceEpoch,
+      nextDayStart.millisecondsSinceEpoch,
+    );
+  }
 
   /// Starts dispatching a `draft` (or `paused`) campaign sequentially.
   Future<void> startCampaign(int campaignId) async {
@@ -238,6 +273,8 @@ class QueueEngine {
     final messageBodies = {
       for (final message in messages) message.id!: message.body,
     };
+
+    _ensureEventListener();
 
     _pauseRequested = false;
     _cancelRequested = false;
@@ -513,6 +550,14 @@ class QueueEngine {
       );
     }
 
+    final attemptsToday = await getAttemptsTodayCount();
+    if (attemptsToday >= dailySendLimit) {
+      return _PreSendCheckResult.pause(
+        QueuePauseReason.dailyLimitReached,
+        'Daily limit of $dailySendLimit SMS attempts reached for today. Resume tomorrow or cancel.',
+      );
+    }
+
     return _PreSendCheckResult.proceed(matchedSim);
   }
 
@@ -673,6 +718,13 @@ class QueueEngine {
     if (!_stateController.isClosed) {
       _stateController.add(next);
     }
+  }
+
+  void _ensureEventListener() {
+    _eventSub ??= _bridge.events.listen(
+      _onNativeEvent,
+      onError: (Object _, StackTrace __) {},
+    );
   }
 
   void _ensureNotDisposed() {
