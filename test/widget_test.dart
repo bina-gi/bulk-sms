@@ -54,6 +54,18 @@ void main() {
     expect(find.text('No contacts yet'), findsOneWidget);
 
     await tester.tap(find.text('Campaigns').last);
+    for (var i = 0; i < 30; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find
+          .text('Campaign history and delivery reports will appear here.')
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
     await tester.pumpAndSettle();
     expect(
       find.text('Campaign history and delivery reports will appear here.'),
@@ -61,11 +73,19 @@ void main() {
     );
 
     await tester.tap(find.text('Settings').last);
+    for (var i = 0; i < 30; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      if (find.text('Daily Send Allowance').evaluate().isNotEmpty &&
+          find.byType(CircularProgressIndicator).evaluate().isEmpty) {
+        break;
+      }
+    }
     await tester.pumpAndSettle();
-    expect(
-      find.text('Sending preferences and permissions will appear here.'),
-      findsOneWidget,
-    );
+    expect(find.text('Default Send Delay'), findsOneWidget);
+    expect(find.text('Daily Send Allowance'), findsOneWidget);
   });
 
   testWidgets('Shared state widgets render expected content and callbacks', (

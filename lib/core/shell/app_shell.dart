@@ -1,12 +1,11 @@
-import 'package:bulk_sms/core/native/debug_sms_test_screen.dart';
-import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/providers/queue_providers.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_history_controller.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_history_screen.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_controller.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_screen.dart';
-import 'package:flutter/foundation.dart';
+import 'package:bulk_sms/features/settings/screens/settings_controller.dart';
+import 'package:bulk_sms/features/settings/screens/settings_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -125,22 +124,10 @@ class _AppShellState extends ConsumerState<AppShell> {
     return Scaffold(
       body: IndexedStack(
         index: activeTab.index,
-        children: [
-          const ContactsScreen(),
-          const CampaignHistoryScreen(),
-          _TabPlaceholderScaffold(
-            icon: Icons.settings_outlined,
-            title: 'Settings',
-            subtitle: 'Sending preferences and permissions will appear here.',
-            actionLabel: kDebugMode ? 'Debug SMS Test' : null,
-            onAction: kDebugMode
-                ? (context) => Navigator.of(context).push<void>(
-                    MaterialPageRoute(
-                      builder: (_) => const DebugSmsTestScreen(),
-                    ),
-                  )
-                : null,
-          ),
+        children: const [
+          ContactsScreen(),
+          CampaignHistoryScreen(),
+          SettingsScreen(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -152,6 +139,8 @@ class _AppShellState extends ConsumerState<AppShell> {
             ref.read(contactsControllerProvider.notifier).refresh();
           } else if (selected == AppTab.campaigns) {
             ref.read(campaignHistoryControllerProvider.notifier).refresh();
+          } else if (selected == AppTab.settings) {
+            ref.read(settingsControllerProvider.notifier).refresh();
           }
         },
         destinations: [
@@ -162,36 +151,6 @@ class _AppShellState extends ConsumerState<AppShell> {
               label: tab.label,
             ),
         ],
-      ),
-    );
-  }
-}
-
-class _TabPlaceholderScaffold extends StatelessWidget {
-  const _TabPlaceholderScaffold({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    this.actionLabel,
-    this.onAction,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final String? actionLabel;
-  final ValueChanged<BuildContext>? onAction;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title)),
-      body: EmptyStateView(
-        icon: icon,
-        title: title,
-        subtitle: subtitle,
-        actionLabel: actionLabel,
-        onAction: onAction != null ? () => onAction!(context) : null,
       ),
     );
   }

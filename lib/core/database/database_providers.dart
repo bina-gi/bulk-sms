@@ -4,6 +4,7 @@ import 'package:bulk_sms/features/campaigns/data/send_attempt_repository.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/contacts/data/contact_repository.dart';
 import 'package:bulk_sms/features/contacts/data/import_batch_repository.dart';
+import 'package:bulk_sms/features/settings/data/settings_repository.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Provides the application's [AppDatabase] instance.
@@ -36,4 +37,9 @@ final sendLogRepositoryProvider = Provider<SendLogRepository>(
 /// Provides [SendAttemptRepository].
 final sendAttemptRepositoryProvider = Provider<SendAttemptRepository>(
   (ref) => SendAttemptRepository(ref.watch(appDatabaseProvider)),
+);
+
+/// Provides [SettingsRepository].
+final settingsRepositoryProvider = Provider<SettingsRepository>(
+  (ref) => SettingsRepository(ref.watch(appDatabaseProvider)),
 );
