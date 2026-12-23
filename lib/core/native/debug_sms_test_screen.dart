@@ -28,6 +28,9 @@ class _DebugSmsTestScreenState extends ConsumerState<DebugSmsTestScreen> {
   int? _selectedSubId;
   bool _isBusy = false;
   String? _statusMessage;
+  Timer? _tickerTimer;
+  int _tickCount = 0;
+  bool _tickerRunning = false;
   final List<SmsDispatchEvent> _eventLog = [];
   StreamSubscription<SmsDispatchEvent>? _eventSub;
 
@@ -47,6 +50,7 @@ class _DebugSmsTestScreenState extends ConsumerState<DebugSmsTestScreen> {
 
   @override
   void dispose() {
+    _tickerTimer?.cancel();
     _eventSub?.cancel();
     _phoneController.dispose();
     _messageController.dispose();
@@ -85,6 +89,77 @@ class _DebugSmsTestScreenState extends ConsumerState<DebugSmsTestScreen> {
         _statusMessage = AppException.from(error).message;
       });
     }
+  }
+
+  Future<void> _startTestTicker() async {
+    if (_tickerRunning) {
+      return;
+    }
+    const maxTicks = 120;
+    try {
+      await ref
+          .read(smsPermissionServiceProvider)
+          .requestNotificationPermission();
+      await ref
+          .read(smsBridgeProvider)
+          .startForegroundService(
+            title: 'Bulk SMS Ticker Test',
+            text: 'Tick 0 / $maxTicks — lock screen or swipe to verify',
+            progress: 0,
+            max: maxTicks,
+          );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _tickCount = 0;
+        _tickerRunning = true;
+      });
+      _tickerTimer?.cancel();
+      _tickerTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+        final next = _tickCount + 1;
+        if (next > maxTicks) {
+          await _stopTestTicker();
+          return;
+        }
+        if (mounted) {
+          setState(() => _tickCount = next);
+        }
+        try {
+          await ref
+              .read(smsBridgeProvider)
+              .updateNotification(
+                title: 'Bulk SMS Ticker Test',
+                text: 'Tick $next / $maxTicks — lock screen or swipe to verify',
+                progress: next,
+                max: maxTicks,
+              );
+        } catch (error) {
+          _tickerTimer?.cancel();
+          if (mounted) {
+            setState(() {
+              _tickerRunning = false;
+              _statusMessage = AppException.from(error).message;
+            });
+          }
+        }
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _statusMessage = AppException.from(error).message);
+    }
+  }
+
+  Future<void> _stopTestTicker() async {
+    _tickerTimer?.cancel();
+    _tickerTimer = null;
+    await ref.read(smsBridgeProvider).stopForegroundService();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _tickerRunning = false);
   }
 
   Future<void> _requestPermissions() async {
@@ -177,7 +252,8 @@ class _DebugSmsTestScreenState extends ConsumerState<DebugSmsTestScreen> {
                   const SizedBox(height: 8),
                   Text(
                     'SEND_SMS: ${perms?.sendSmsGranted ?? false} • '
-                    'READ_PHONE_STATE: ${perms?.phoneStateGranted ?? false}',
+                    'READ_PHONE_STATE: ${perms?.phoneStateGranted ?? false} • '
+                    'NOTIFICATIONS: ${perms?.notificationGranted ?? false}',
                   ),
                   const SizedBox(height: 8),
                   Wrap(
@@ -258,6 +334,41 @@ class _DebugSmsTestScreenState extends ConsumerState<DebugSmsTestScreen> {
             const SizedBox(height: 8),
             Text(_statusMessage!),
           ],
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Foreground Ticker Test',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _tickerRunning
+                        ? 'Ticker running: tick $_tickCount'
+                        : 'Ticker stopped (last tick: $_tickCount)',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        onPressed: _tickerRunning ? null : _startTestTicker,
+                        child: const Text('Start Test Ticker'),
+                      ),
+                      TextButton(
+                        onPressed: _tickerRunning ? _stopTestTicker : null,
+                        child: const Text('Stop Test Ticker'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
           const SizedBox(height: 16),
           Text('Native Events', style: Theme.of(context).textTheme.titleMedium),
           for (final event in _eventLog)

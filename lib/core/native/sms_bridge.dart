@@ -139,6 +139,7 @@ final class SmsPermissionStatus {
     required this.sendSmsGranted,
     required this.phoneStateGranted,
     required this.permanentlyDenied,
+    this.notificationGranted = true,
   });
 
   /// Whether `SEND_SMS` is granted.
@@ -146,6 +147,9 @@ final class SmsPermissionStatus {
 
   /// Whether `READ_PHONE_STATE` is granted.
   final bool phoneStateGranted;
+
+  /// Whether `POST_NOTIFICATIONS` is granted (always `true` below API 33).
+  final bool notificationGranted;
 
   /// Whether either required permission is permanently denied (requires App Settings).
   final bool permanentlyDenied;
@@ -160,20 +164,28 @@ final class SmsPermissionStatus {
           runtimeType == other.runtimeType &&
           sendSmsGranted == other.sendSmsGranted &&
           phoneStateGranted == other.phoneStateGranted &&
+          notificationGranted == other.notificationGranted &&
           permanentlyDenied == other.permanentlyDenied;
 
   @override
-  int get hashCode =>
-      Object.hash(sendSmsGranted, phoneStateGranted, permanentlyDenied);
+  int get hashCode => Object.hash(
+    sendSmsGranted,
+    phoneStateGranted,
+    notificationGranted,
+    permanentlyDenied,
+  );
 }
 
 /// Abstraction over `permission_handler` for testing runtime SMS permissions.
 abstract class SmsPermissionGateway {
-  /// Checks the current status of `SEND_SMS` and `READ_PHONE_STATE`.
+  /// Checks the current status of `SEND_SMS`, `READ_PHONE_STATE`, and notifications.
   Future<SmsPermissionStatus> checkStatus();
 
-  /// Requests `SEND_SMS` and `READ_PHONE_STATE`.
+  /// Requests `SEND_SMS`, `READ_PHONE_STATE`, and notification permissions.
   Future<SmsPermissionStatus> requestPermissions();
+
+  /// Requests `POST_NOTIFICATIONS` on Android 13+ (API 33+); granted automatically below API 33.
+  Future<bool> requestNotificationPermission();
 
   /// Opens the Android system App Settings page for this app.
   Future<bool> openAppSettings();
@@ -188,17 +200,31 @@ class PluginSmsPermissionGateway implements SmsPermissionGateway {
   Future<SmsPermissionStatus> checkStatus() async {
     final smsStatus = await ph.Permission.sms.status;
     final phoneStatus = await ph.Permission.phone.status;
-    return _mapStatuses(smsStatus, phoneStatus);
+    final notificationStatus = await ph.Permission.notification.status;
+    return _mapStatuses(smsStatus, phoneStatus, notificationStatus);
   }
 
   @override
   Future<SmsPermissionStatus> requestPermissions() async {
-    final statuses = await [ph.Permission.sms, ph.Permission.phone].request();
+    final statuses = await [
+      ph.Permission.sms,
+      ph.Permission.phone,
+      ph.Permission.notification,
+    ].request();
     final smsStatus =
         statuses[ph.Permission.sms] ?? await ph.Permission.sms.status;
     final phoneStatus =
         statuses[ph.Permission.phone] ?? await ph.Permission.phone.status;
-    return _mapStatuses(smsStatus, phoneStatus);
+    final notificationStatus =
+        statuses[ph.Permission.notification] ??
+        await ph.Permission.notification.status;
+    return _mapStatuses(smsStatus, phoneStatus, notificationStatus);
+  }
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    final status = await ph.Permission.notification.request();
+    return status.isGranted;
   }
 
   @override
@@ -207,30 +233,36 @@ class PluginSmsPermissionGateway implements SmsPermissionGateway {
   SmsPermissionStatus _mapStatuses(
     ph.PermissionStatus smsStatus,
     ph.PermissionStatus phoneStatus,
+    ph.PermissionStatus notificationStatus,
   ) {
     return SmsPermissionStatus(
       sendSmsGranted: smsStatus.isGranted,
       phoneStateGranted: phoneStatus.isGranted,
+      notificationGranted: notificationStatus.isGranted,
       permanentlyDenied:
           smsStatus.isPermanentlyDenied || phoneStatus.isPermanentlyDenied,
     );
   }
 }
 
-/// Helper for checking/requesting `SEND_SMS` & `READ_PHONE_STATE` and opening
-/// Android App Settings when needed.
+/// Helper for checking/requesting `SEND_SMS`, `READ_PHONE_STATE`, and `POST_NOTIFICATIONS`,
+/// and opening Android App Settings when needed.
 class SmsPermissionService {
   /// Creates an [SmsPermissionService].
   const SmsPermissionService(this._gateway);
 
   final SmsPermissionGateway _gateway;
 
-  /// Returns current `SEND_SMS` and `READ_PHONE_STATE` permission status.
+  /// Returns current `SEND_SMS`, `READ_PHONE_STATE`, and notification permission status.
   Future<SmsPermissionStatus> checkPermissions() => _gateway.checkStatus();
 
-  /// Requests `SEND_SMS` and `READ_PHONE_STATE` permissions.
+  /// Requests runtime SMS, phone state, and notification permissions.
   Future<SmsPermissionStatus> requestPermissions() =>
       _gateway.requestPermissions();
+
+  /// Requests `POST_NOTIFICATIONS` on Android 13+ (API 33+).
+  Future<bool> requestNotificationPermission() =>
+      _gateway.requestNotificationPermission();
 
   /// Opens the system App Settings page so the user can grant revoked permissions.
   Future<bool> openAppSettings() => _gateway.openAppSettings();
@@ -294,6 +326,58 @@ class SmsBridge {
       });
     } on PlatformException catch (error, stackTrace) {
       throw _mapPlatformException(error, stackTrace, 'send SMS');
+    }
+  }
+
+  /// Starts [SmsForegroundService] with an ongoing progress notification and
+  /// partial `WakeLock`.
+  Future<void> startForegroundService({
+    String title = 'Bulk SMS',
+    String text = 'Sending SMS...',
+    int? progress,
+    int? max,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod<void>('startForegroundService', {
+        'title': title,
+        'text': text,
+        if (progress != null) 'progress': progress,
+        if (max != null) 'max': max,
+      });
+    } on PlatformException catch (error, stackTrace) {
+      throw _mapPlatformException(
+        error,
+        stackTrace,
+        'start foreground service',
+      );
+    }
+  }
+
+  /// Updates the active foreground service notification text/progress.
+  Future<void> updateNotification({
+    String title = 'Bulk SMS',
+    required String text,
+    int? progress,
+    int? max,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod<void>('updateNotification', {
+        'title': title,
+        'text': text,
+        if (progress != null) 'progress': progress,
+        if (max != null) 'max': max,
+      });
+    } on PlatformException catch (error, stackTrace) {
+      throw _mapPlatformException(error, stackTrace, 'update notification');
+    }
+  }
+
+  /// Stops [SmsForegroundService] and releases its partial `WakeLock`.
+  Future<void> stopForegroundService() async {
+    try {
+      await _methodChannel.invokeMethod<void>('stopForegroundService');
+    } on PlatformException catch (error, stackTrace) {
+      throw _mapPlatformException(error, stackTrace, 'stop foreground service');
     }
   }
 
