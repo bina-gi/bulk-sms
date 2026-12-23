@@ -266,21 +266,24 @@ class ComposeCampaignController extends Notifier<ComposeCampaignState> {
     _initialized = true;
 
     final now = ref.read(queueClockProvider).now().toLocal();
-    final defaultDelay = ref
+    final fallbackDelay = ref
         .read(defaultCampaignDelaySecondsProvider)
         .clamp(1, 30);
     final engine = ref.read(queueEngineProvider);
     final contactRepo = ref.read(contactRepositoryProvider);
+    final settingsRepo = ref.read(settingsRepositoryProvider);
 
     state = state.copyWith(
       title: _formatAutoTitle(now),
-      delaySeconds: defaultDelay,
+      delaySeconds: fallbackDelay,
       dailyLimit: engine.dailySendLimit,
       isLoading: true,
       clearErrorMessage: true,
     );
 
     try {
+      final storedDelay = await settingsRepo.getDefaultDelaySeconds();
+      final effectiveDelay = (storedDelay ?? fallbackDelay).clamp(1, 30);
       final contacts = await contactRepo.findByIds(selectedContactIds);
       final usedToday = await engine.getAttemptsTodayCount();
       final remaining = math.max(0, engine.dailySendLimit - usedToday);
@@ -297,6 +300,7 @@ class ComposeCampaignController extends Notifier<ComposeCampaignState> {
       state = _applySimRules(
         state.copyWith(
           contacts: contacts,
+          delaySeconds: effectiveDelay,
           remainingDailyAllowance: remaining,
           permissionStatus: perms,
           isLoading: false,
