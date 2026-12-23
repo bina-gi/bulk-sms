@@ -16,12 +16,16 @@ class _FakePermissionGateway implements SmsPermissionGateway {
     permanentlyDenied: false,
   );
   bool openedSettings = false;
+  bool notificationGranted = true;
 
   @override
   Future<SmsPermissionStatus> checkStatus() async => statusToReturn;
 
   @override
   Future<SmsPermissionStatus> requestPermissions() async => requestResult;
+
+  @override
+  Future<bool> requestNotificationPermission() async => notificationGranted;
 
   @override
   Future<bool> openAppSettings() async {
@@ -224,8 +228,76 @@ void main() {
       final requested = await service.requestPermissions();
       expect(requested.allGranted, isTrue);
 
+      expect(await service.requestNotificationPermission(), isTrue);
+
       expect(await service.openAppSettings(), isTrue);
       expect(gateway.openedSettings, isTrue);
+    });
+  });
+
+  group('SmsBridge foreground service methods', () {
+    test(
+      'startForegroundService, updateNotification, and stopForegroundService invoke channel cleanly',
+      () async {
+        final calls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(methodChannel, (call) async {
+              calls.add(call);
+              return null;
+            });
+
+        await bridge.startForegroundService(
+          title: 'Campaign 1',
+          text: 'Sending SMS: 0 / 10',
+          progress: 0,
+          max: 10,
+        );
+        await bridge.updateNotification(
+          title: 'Campaign 1',
+          text: 'Sending SMS: 3 / 10',
+          progress: 3,
+          max: 10,
+        );
+        await bridge.stopForegroundService();
+
+        expect(calls.map((c) => c.method).toList(), [
+          'startForegroundService',
+          'updateNotification',
+          'stopForegroundService',
+        ]);
+        expect(calls[0].arguments, {
+          'title': 'Campaign 1',
+          'text': 'Sending SMS: 0 / 10',
+          'progress': 0,
+          'max': 10,
+        });
+        expect(calls[1].arguments, {
+          'title': 'Campaign 1',
+          'text': 'Sending SMS: 3 / 10',
+          'progress': 3,
+          'max': 10,
+        });
+        expect(calls[2].arguments, isNull);
+      },
+    );
+
+    test('maps foreground PlatformException to AppSmsException', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(methodChannel, (call) async {
+            throw PlatformException(
+              code: 'FOREGROUND_START_FAILED',
+              message: 'Blocked in background',
+            );
+          });
+
+      await expectLater(
+        () => bridge.startForegroundService(),
+        throwsA(
+          isA<AppSmsException>()
+              .having((e) => e.code, 'code', 'FOREGROUND_START_FAILED')
+              .having((e) => e.message, 'message', 'Blocked in background'),
+        ),
+      );
     });
   });
 }

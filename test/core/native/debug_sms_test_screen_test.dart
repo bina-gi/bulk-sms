@@ -14,12 +14,19 @@ class _FakePermissionGateway implements SmsPermissionGateway {
     permanentlyDenied: false,
   );
   bool openedSettings = false;
+  bool notificationRequested = false;
 
   @override
   Future<SmsPermissionStatus> checkStatus() async => status;
 
   @override
   Future<SmsPermissionStatus> requestPermissions() async => status;
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    notificationRequested = true;
+    return true;
+  }
 
   @override
   Future<bool> openAppSettings() async {
@@ -33,6 +40,7 @@ class _FakeSmsBridge extends SmsBridge {
       StreamController<SmsDispatchEvent>.broadcast();
 
   final List<Map<String, Object?>> sendCalls = [];
+  final List<String> foregroundActions = [];
 
   List<SimInfo> simsToReturn = const [
     SimInfo(
@@ -70,6 +78,31 @@ class _FakeSmsBridge extends SmsBridge {
       'message': message,
       'subscriptionId': subscriptionId,
     });
+  }
+
+  @override
+  Future<void> startForegroundService({
+    String title = 'Bulk SMS',
+    String text = 'Sending SMS...',
+    int? progress,
+    int? max,
+  }) async {
+    foregroundActions.add('start:$title:$text');
+  }
+
+  @override
+  Future<void> updateNotification({
+    String title = 'Bulk SMS',
+    required String text,
+    int? progress,
+    int? max,
+  }) async {
+    foregroundActions.add('update:$text');
+  }
+
+  @override
+  Future<void> stopForegroundService() async {
+    foregroundActions.add('stop');
   }
 
   Future<void> dispose() => eventController.close();
@@ -176,5 +209,53 @@ void main() {
     await tester.scrollUntilVisible(eventTile, 200, scrollable: listScrollable);
     expect(eventTile, findsOneWidget);
     expect(find.text('NO_SERVICE'), findsOneWidget);
+  });
+
+  testWidgets('test ticker starts foreground service, updates, and stops', (
+    tester,
+  ) async {
+    final gateway = _FakePermissionGateway();
+    final bridge = _FakeSmsBridge();
+    addTearDown(bridge.dispose);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          smsPermissionServiceProvider.overrideWithValue(
+            SmsPermissionService(gateway),
+          ),
+          smsBridgeProvider.overrideWithValue(bridge),
+        ],
+        child: const MaterialApp(home: DebugSmsTestScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.drag(find.byType(ListView), const Offset(0, -500));
+    await tester.pumpAndSettle();
+    final startButton = find.text('Start Test Ticker');
+    await tester.ensureVisible(startButton);
+    await tester.pumpAndSettle();
+    await tester.tap(startButton);
+    await tester.pump();
+
+    expect(gateway.notificationRequested, isTrue);
+    expect(
+      bridge.foregroundActions.first,
+      startsWith('start:Bulk SMS Ticker Test:Tick 0 / 120'),
+    );
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(
+      bridge.foregroundActions.where((a) => a.startsWith('update:')).length,
+      2,
+    );
+
+    final stopButton = find.text('Stop Test Ticker');
+    await tester.ensureVisible(stopButton);
+    await tester.pumpAndSettle();
+    await tester.tap(stopButton);
+    await tester.pump();
+    expect(bridge.foregroundActions.last, 'stop');
   });
 }
