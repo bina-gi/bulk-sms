@@ -1,5 +1,9 @@
 import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/core/errors/app_exception.dart';
+import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
+import 'package:bulk_sms/features/campaigns/models/send_log.dart';
+import 'package:bulk_sms/features/contacts/models/contact.dart';
 
 /// Paired [Campaign] and its ordered [CampaignMessage] list.
 class CampaignWithMessages {
@@ -49,6 +53,126 @@ class CampaignRepository {
     });
   }
 
+  /// Atomically creates a [campaign], ordered [messageBodies], and sequential
+  /// per-contact [SendLog] rows inside a single SQLite transaction.
+  ///
+  /// When [SimMode.alternate] is selected, SIMs from [sims] are assigned round-
+  /// robin by recipient index (`contactIndex % sims.length`) so all messages
+  /// to the same recipient share the same SIM card.
+  Future<CampaignWithMessages> createCampaignWithQueue({
+    required String title,
+    required List<Contact> contacts,
+    required List<String> messageBodies,
+    required SimMode simMode,
+    required List<SimInfo> sims,
+    required int delayMs,
+    required int createdAt,
+  }) {
+    final trimmedTitle = title.trim();
+    if (trimmedTitle.isEmpty) {
+      throw const AppValidationException('Campaign title cannot be empty.');
+    }
+    if (contacts.isEmpty) {
+      throw const AppValidationException(
+        'Select at least one contact to create a campaign.',
+      );
+    }
+    final sanitizedBodies = messageBodies
+        .map((body) => body)
+        .where((body) => body.isNotEmpty)
+        .toList(growable: false);
+    if (sanitizedBodies.isEmpty) {
+      throw const AppValidationException(
+        'Add at least one non-empty message template.',
+      );
+    }
+    if (sims.isEmpty) {
+      throw const AppValidationException(
+        'Select at least one active SIM card.',
+      );
+    }
+    if (delayMs < 0) {
+      throw const AppValidationException(
+        'Send delay must be greater than or equal to 0 ms.',
+      );
+    }
+
+    final singleSim = simMode == SimMode.single ? sims.first : null;
+    final simLabel = simMode == SimMode.alternate
+        ? 'Alternate (${sims.map((s) => 'SIM ${s.slotIndex + 1}').join(' / ')})'
+        : singleSim!.label;
+
+    final campaign = Campaign(
+      title: trimmedTitle,
+      simMode: simMode,
+      simSubscriptionId: singleSim?.subscriptionId,
+      simLabel: simLabel,
+      delayMs: delayMs,
+      status: CampaignStatus.draft,
+      createdAt: createdAt,
+    );
+
+    return guardDbCall('create campaign with queue', () async {
+      final db = await _appDatabase.database;
+      return db.transaction((txn) async {
+        final campaignId = await txn.insert('campaigns', campaign.toMap());
+        final savedCampaign = campaign.copyWith(id: campaignId);
+
+        final savedMessages = <CampaignMessage>[];
+        for (var i = 0; i < sanitizedBodies.length; i++) {
+          final message = CampaignMessage(
+            campaignId: campaignId,
+            sequenceOrder: i + 1,
+            body: sanitizedBodies[i],
+          );
+          final messageId = await txn.insert(
+            'campaign_messages',
+            message.toMap(),
+          );
+          savedMessages.add(message.copyWith(id: messageId));
+        }
+
+        final batch = txn.batch();
+        for (
+          var contactIndex = 0;
+          contactIndex < contacts.length;
+          contactIndex++
+        ) {
+          final contact = contacts[contactIndex];
+          final contactId = contact.id;
+          if (contactId == null || contact.isArchived) {
+            throw const AppValidationException(
+              'All selected contacts must be persisted and active.',
+            );
+          }
+          final assignedSim = simMode == SimMode.alternate
+              ? sims[contactIndex % sims.length]
+              : singleSim!;
+
+          for (final message in savedMessages) {
+            final log = SendLog(
+              campaignId: campaignId,
+              contactId: contactId,
+              messageId: message.id!,
+              phoneSnapshot: contact.phoneNumber,
+              nameSnapshot: contact.name,
+              simSubscriptionId: assignedSim.subscriptionId,
+              simSlotIndex: assignedSim.slotIndex,
+              status: SendLogStatus.pending,
+            );
+            batch.insert('send_logs', log.toMap());
+          }
+        }
+        await batch.commit(noResult: true);
+
+        return CampaignWithMessages(
+          campaign: savedCampaign,
+          messages: savedMessages,
+        );
+      });
+    });
+  }
+
   /// Finds a campaign by [id], or returns `null` if not found.
   Future<Campaign?> findById(int id) {
     return guardDbCall('find campaign by id', () async {
@@ -89,6 +213,27 @@ class CampaignRepository {
         orderBy: 'created_at DESC, id DESC',
       );
       return rows.map(Campaign.fromMap).toList(growable: false);
+    });
+  }
+
+  /// Returns true if any campaign (optionally excluding [excludeCampaignId]) is `running`.
+  Future<bool> hasRunningCampaign({int? excludeCampaignId}) {
+    return guardDbCall('check running campaign', () async {
+      final db = await _appDatabase.database;
+      final where = excludeCampaignId != null
+          ? 'status = ? AND id != ?'
+          : 'status = ?';
+      final whereArgs = excludeCampaignId != null
+          ? [CampaignStatus.running.dbValue, excludeCampaignId]
+          : [CampaignStatus.running.dbValue];
+      final rows = await db.query(
+        'campaigns',
+        columns: ['id'],
+        where: where,
+        whereArgs: whereArgs,
+        limit: 1,
+      );
+      return rows.isNotEmpty;
     });
   }
 

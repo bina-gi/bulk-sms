@@ -1,5 +1,7 @@
 import 'package:bulk_sms/core/native/debug_sms_test_screen.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
+import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
+import 'package:bulk_sms/features/campaigns/providers/queue_providers.dart';
 import 'package:bulk_sms/features/contacts/screens/contacts_screen.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -45,13 +47,77 @@ final appTabProvider = NotifierProvider<AppTabNotifier, AppTab>(
 );
 
 /// Root application shell containing the three primary tabs.
-class AppShell extends ConsumerWidget {
+class AppShell extends ConsumerStatefulWidget {
   /// Creates an [AppShell].
   const AppShell({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends ConsumerState<AppShell> {
+  bool _recoveryPromptVisible = false;
+
+  Future<void> _showRecoveryPrompt(RecoveredCampaign recovered) async {
+    if (_recoveryPromptVisible || !mounted) {
+      return;
+    }
+    _recoveryPromptVisible = true;
+    try {
+      final action = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Interrupted Campaign Found'),
+          content: Text(
+            '“${recovered.campaign.title}” was interrupted before finishing.\n'
+            '${recovered.interruptedCount} in-flight message(s) were marked failed (INTERRUPTED), and '
+            '${recovered.pendingCount} pending message(s) remain.\n\n'
+            'Resume sending remaining pending messages or cancel this campaign?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop('cancel'),
+              child: const Text('Cancel Campaign'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop('resume'),
+              child: const Text('Resume'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) {
+        return;
+      }
+      final notifier = ref.read(launchRecoveryProvider.notifier);
+      final id = recovered.campaign.id!;
+      if (action == 'resume') {
+        await notifier.resumeRecovered(id);
+      } else if (action == 'cancel') {
+        await notifier.cancelRecovered(id);
+      }
+    } finally {
+      _recoveryPromptVisible = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final activeTab = ref.watch(appTabProvider);
+    ref.listen<AsyncValue<List<RecoveredCampaign>>>(launchRecoveryProvider, (
+      _,
+      next,
+    ) {
+      final list = next.asData?.value;
+      if (list != null && list.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && list.isNotEmpty) {
+            _showRecoveryPrompt(list.first);
+          }
+        });
+      }
+    });
 
     return Scaffold(
       body: IndexedStack(
