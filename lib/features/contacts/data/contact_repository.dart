@@ -62,6 +62,42 @@ class ContactRepository {
     });
   }
 
+  /// Loads active (non-archived) contacts matching [ids], sorted by name.
+  Future<List<Contact>> findByIds(Iterable<int> ids) {
+    final uniqueIds = ids.toList(growable: false);
+    if (uniqueIds.isEmpty) {
+      return Future.value(const []);
+    }
+    return guardDbCall('find contacts by ids', () async {
+      final db = await _appDatabase.database;
+      final loaded = <Contact>[];
+      const chunkSize = 900;
+      for (var offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+        final chunk = uniqueIds.sublist(
+          offset,
+          offset + chunkSize > uniqueIds.length
+              ? uniqueIds.length
+              : offset + chunkSize,
+        );
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final rows = await db.query(
+          'contacts',
+          where: 'deleted_at IS NULL AND id IN ($placeholders)',
+          whereArgs: chunk,
+        );
+        loaded.addAll(rows.map(Contact.fromMap));
+      }
+      loaded.sort((a, b) {
+        final nameCmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        if (nameCmp != 0) {
+          return nameCmp;
+        }
+        return (a.id ?? 0).compareTo(b.id ?? 0);
+      });
+      return loaded;
+    });
+  }
+
   /// Finds a contact by normalized [phoneNumber].
   Future<Contact?> findByPhoneNumber(
     String phoneNumber, {

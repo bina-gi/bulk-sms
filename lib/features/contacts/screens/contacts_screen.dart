@@ -2,6 +2,7 @@ import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/core/widgets/error_state_view.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
+import 'package:bulk_sms/features/composer/screens/compose_campaign_screen.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
 import 'package:bulk_sms/features/contacts/screens/contact_form_dialog.dart';
@@ -108,8 +109,7 @@ class _ContactsScreenState extends ConsumerState<ContactsScreen> {
   void _openComposePlaceholder(Set<int> selectedIds) {
     Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) =>
-            ComposePlaceholderScreen(selectedContactIds: selectedIds),
+        builder: (_) => ComposeCampaignScreen(selectedContactIds: selectedIds),
       ),
     );
   }
@@ -438,27 +438,6 @@ class _SelectionActionBar extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// Placeholder route opened when tapping Compose from the contacts action bar.
-class ComposePlaceholderScreen extends StatelessWidget {
-  /// Creates a [ComposePlaceholderScreen].
-  const ComposePlaceholderScreen({super.key, required this.selectedContactIds});
-
-  /// Contact IDs selected for the upcoming campaign.
-  final Set<int> selectedContactIds;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Compose Campaign')),
-      body: EmptyStateView(
-        icon: Icons.edit_note_outlined,
-        title: '${selectedContactIds.length} Contacts Selected',
-        subtitle: 'Multi-message composer and SIM selection will appear here.',
       ),
     );
   }
