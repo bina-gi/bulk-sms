@@ -69,6 +69,14 @@ class AppDatabase {
     });
   }
 
+  /// Executes [action] inside a single SQLite transaction.
+  Future<T> runInTransaction<T>(Future<T> Function(Transaction txn) action) {
+    return guardDbCall('run database transaction', () async {
+      final db = await database;
+      return db.transaction(action);
+    });
+  }
+
   /// Closes the active database connection if open.
   Future<void> close() async {
     final existing = _database;

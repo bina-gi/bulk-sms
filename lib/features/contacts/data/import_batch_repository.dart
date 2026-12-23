@@ -1,5 +1,6 @@
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/features/contacts/models/import_batch.dart';
+import 'package:sqflite/sqflite.dart';
 
 /// Repository for [ImportBatch] records and batch-level delivery statistics.
 class ImportBatchRepository {
@@ -9,9 +10,9 @@ class ImportBatchRepository {
   final AppDatabase _appDatabase;
 
   /// Inserts a new [batch] and returns the persisted record with its ID.
-  Future<ImportBatch> insert(ImportBatch batch) {
+  Future<ImportBatch> insert(ImportBatch batch, {DatabaseExecutor? executor}) {
     return guardDbCall('insert import batch', () async {
-      final db = await _appDatabase.database;
+      final db = executor ?? await _appDatabase.database;
       final id = await db.insert('import_batches', batch.toMap());
       return batch.copyWith(id: id);
     });
@@ -47,9 +48,13 @@ class ImportBatchRepository {
   }
 
   /// Updates the [importedCount] for batch [id].
-  Future<int> updateImportedCount(int id, int importedCount) {
+  Future<int> updateImportedCount(
+    int id,
+    int importedCount, {
+    DatabaseExecutor? executor,
+  }) {
     return guardDbCall('update import batch count', () async {
-      final db = await _appDatabase.database;
+      final db = executor ?? await _appDatabase.database;
       return db.update(
         'import_batches',
         {'imported_count': importedCount},
