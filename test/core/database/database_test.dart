@@ -62,6 +62,7 @@ void main() {
           'campaign_messages',
           'send_logs',
           'send_attempts',
+          'settings',
         ]),
       );
 
@@ -140,6 +141,80 @@ void main() {
       expect(marker, hasLength(1));
       await v2Db.close();
     });
+
+    test(
+      'upgrades v1 database to v2 adding settings table while keeping existing data',
+      () async {
+        final dbPath =
+            '${inMemoryDatabasePath}_v1_to_v2_${DateTime.now().microsecondsSinceEpoch}';
+        final v1Db = AppDatabase(
+          databaseFactory: databaseFactoryFfi,
+          dbPath: dbPath,
+          version: 1,
+        );
+        await ContactRepository(v1Db).insert(
+          const Contact(
+            name: 'Legacy Contact',
+            phoneNumber: '+251911223344',
+            createdAt: 100,
+          ),
+        );
+        await v1Db.close();
+
+        final upgradedDb = AppDatabase(
+          databaseFactory: databaseFactoryFfi,
+          dbPath: dbPath,
+        );
+        final opened = await upgradedDb.database;
+        expect(await opened.getVersion(), currentDbVersion);
+
+        final contacts = await ContactRepository(upgradedDb).getAll();
+        expect(contacts.map((c) => c.phoneNumber), ['+251911223344']);
+
+        final settingsTable = await opened.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+        );
+        expect(settingsTable, hasLength(1));
+        await upgradedDb.close();
+      },
+    );
+
+    test(
+      'upgrades v1 database to v2 adding settings table while keeping existing data',
+      () async {
+        final dbPath =
+            '${inMemoryDatabasePath}_v1_to_v2_${DateTime.now().microsecondsSinceEpoch}';
+        final v1Db = AppDatabase(
+          databaseFactory: databaseFactoryFfi,
+          dbPath: dbPath,
+          version: 1,
+        );
+        await ContactRepository(v1Db).insert(
+          const Contact(
+            name: 'Legacy Contact',
+            phoneNumber: '+251911223344',
+            createdAt: 100,
+          ),
+        );
+        await v1Db.close();
+
+        final upgradedDb = AppDatabase(
+          databaseFactory: databaseFactoryFfi,
+          dbPath: dbPath,
+        );
+        final opened = await upgradedDb.database;
+        expect(await opened.getVersion(), currentDbVersion);
+
+        final contacts = await ContactRepository(upgradedDb).getAll();
+        expect(contacts.map((c) => c.phoneNumber), ['+251911223344']);
+
+        final settingsTable = await opened.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+        );
+        expect(settingsTable, hasLength(1));
+        await upgradedDb.close();
+      },
+    );
   });
 
   group('Constraints & Unique Phone', () {

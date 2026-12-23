@@ -4,10 +4,13 @@ import 'package:sqflite/sqflite.dart';
 typedef MigrationStep = Future<void> Function(Database db);
 
 /// Latest SQLite schema version.
-const int currentDbVersion = 1;
+const int currentDbVersion = 2;
 
 /// Ordered migration steps keyed by target schema version (`1..N`).
-final Map<int, MigrationStep> defaultDbMigrations = {1: _migrateToV1};
+final Map<int, MigrationStep> defaultDbMigrations = {
+  1: _migrateToV1,
+  2: _migrateToV2,
+};
 
 /// Executes all migrations strictly greater than [fromVersion] up to [toVersion].
 Future<void> runMigrations(
@@ -145,4 +148,14 @@ Future<void> _migrateToV1(Database db) async {
     'CREATE INDEX idx_attempts_dispatched_at ON send_attempts(dispatched_at)',
   );
   await db.execute('CREATE INDEX idx_attempts_log_id ON send_attempts(log_id)');
+}
+
+Future<void> _migrateToV2(Database db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  ''');
 }
