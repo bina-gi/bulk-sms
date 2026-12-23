@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Signed Release APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.32.8
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.32.8'
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Verify formatting
+        run: dart format --set-exit-if-changed .
+
+      - name: Run static analysis
+        run: flutter analyze
+
+      - name: Run unit and widget tests
+        run: flutter test
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "tag_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=v${TAG_VERSION}+${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Require and decode release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "${KEYSTORE_BASE64:-}" ]] && MISSING+=("KEYSTORE_BASE64")
+          [[ -z "${KEYSTORE_PASSWORD:-}" ]] && MISSING+=("KEYSTORE_PASSWORD")
+          [[ -z "${KEY_ALIAS:-}" ]] && MISSING+=("KEY_ALIAS")
+          [[ -z "${KEY_PASSWORD:-}" ]] && MISSING+=("KEY_PASSWORD")
+
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing required release signing secret(s): ${MISSING[*]}"
+            exit 1
+          fi
+
+          KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_FILE}"
+          if [[ ! -s "${KEYSTORE_FILE}" ]]; then
+            echo "::error::Decoded keystore file is empty."
+            exit 1
+          fi
+          echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+
+      - name: Build split-per-abi release APKs
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          flutter build apk --release \
+            --split-per-abi \
+            --target-platform android-arm,android-arm64 \
+            --build-name="${{ steps.meta.outputs.tag_version }}" \
+            --build-number="${GITHUB_RUN_NUMBER}"
+
+          mkdir -p dist
+          PREFIX="bulk-sms-${{ steps.meta.outputs.version_tag }}"
+          SHA="${{ steps.meta.outputs.short_sha }}"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
+            "dist/${PREFIX}-armeabi-v7a-${SHA}.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            "dist/${PREFIX}-arm64-v8a-${SHA}.apk"
+
+      - name: Build universal release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          flutter build apk --release \
+            --target-platform android-arm,android-arm64 \
+            --build-name="${{ steps.meta.outputs.tag_version }}" \
+            --build-number="${GITHUB_RUN_NUMBER}"
+
+          PREFIX="bulk-sms-${{ steps.meta.outputs.version_tag }}"
+          SHA="${{ steps.meta.outputs.short_sha }}"
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "dist/${PREFIX}-universal-${SHA}.apk"
+
+      - name: Verify APK signatures (API 23 v1 & v2) and version codes
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+
+          for apk in dist/*.apk; do
+            echo "Verifying ${apk}..."
+            VERIFY_OUT=$("${APKSIGNER}" verify --verbose --min-sdk-version 23 "${apk}")
+            echo "${VERIFY_OUT}"
+            echo "${VERIFY_OUT}" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "${VERIFY_OUT}" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+
+            VCODE=$("${AAPT2}" dump badging "${apk}" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)
+            echo "versionCode=${VCODE} (expected ${GITHUB_RUN_NUMBER})"
+            if [[ "${VCODE}" != "${GITHUB_RUN_NUMBER}" ]]; then
+              echo "::error::Inconsistent versionCode ${VCODE} in ${apk}, expected ${GITHUB_RUN_NUMBER}"
+              exit 1
+            fi
+          done
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach APKs to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release-keystore.jks"
