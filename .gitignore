@@ -46,3 +46,9 @@ app.*.map.json
 
 # FVM Version Cache
 .fvm/
+
+# Signing secrets & keystores (never commit)
+*.jks
+*.keystore
+*.p12
+key.properties
