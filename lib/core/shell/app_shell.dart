@@ -1,4 +1,5 @@
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
+import 'package:bulk_sms/features/contacts/screens/contacts_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -51,21 +52,16 @@ class AppShell extends ConsumerWidget {
     final activeTab = ref.watch(appTabProvider);
 
     return Scaffold(
-      appBar: AppBar(title: Text(activeTab.label)),
       body: IndexedStack(
         index: activeTab.index,
         children: const [
-          _TabPlaceholder(
-            icon: Icons.contacts_outlined,
-            title: 'Contacts',
-            subtitle: 'Contact import and management will appear here.',
-          ),
-          _TabPlaceholder(
+          ContactsScreen(),
+          _TabPlaceholderScaffold(
             icon: Icons.campaign_outlined,
             title: 'Campaigns',
             subtitle: 'Campaign history and delivery reports will appear here.',
           ),
-          _TabPlaceholder(
+          _TabPlaceholderScaffold(
             icon: Icons.settings_outlined,
             title: 'Settings',
             subtitle: 'Sending preferences and permissions will appear here.',
@@ -90,8 +86,8 @@ class AppShell extends ConsumerWidget {
   }
 }
 
-class _TabPlaceholder extends StatelessWidget {
-  const _TabPlaceholder({
+class _TabPlaceholderScaffold extends StatelessWidget {
+  const _TabPlaceholderScaffold({
     required this.icon,
     required this.title,
     required this.subtitle,
@@ -103,6 +99,9 @@ class _TabPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return EmptyStateView(icon: icon, title: title, subtitle: subtitle);
+    return Scaffold(
+      appBar: AppBar(title: Text(title)),
+      body: EmptyStateView(icon: icon, title: title, subtitle: subtitle),
+    );
   }
 }
