@@ -1,3 +1,4 @@
+import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
@@ -5,6 +6,7 @@ import 'package:bulk_sms/core/widgets/loading_view.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_report_controller.dart';
+import 'package:bulk_sms/features/campaigns/services/campaign_csv_exporter.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -166,6 +168,29 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
     }
   }
 
+  Future<void> _exportCsv(CampaignCsvExportScope scope) async {
+    try {
+      final outcome = await ref
+          .read(campaignCsvExporterProvider)
+          .exportCampaign(campaignId: widget.campaignId, scope: scope);
+      if (!mounted) {
+        return;
+      }
+      if (outcome case CsvExportSaved(:final fileName, :final rowCount)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Exported $rowCount row(s) to $fileName.')),
+        );
+      }
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(AppException.from(error).message)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(campaignReportControllerProvider);
@@ -175,7 +200,27 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
     return DefaultTabController(
       length: 3,
       child: Scaffold(
-        appBar: AppBar(title: Text(campaign?.title ?? 'Campaign Report')),
+        appBar: AppBar(
+          title: Text(campaign?.title ?? 'Campaign Report'),
+          actions: [
+            if (campaign != null)
+              PopupMenuButton<CampaignCsvExportScope>(
+                tooltip: 'Export CSV',
+                onSelected: _exportCsv,
+                itemBuilder: (context) => [
+                  const PopupMenuItem(
+                    value: CampaignCsvExportScope.full,
+                    child: Text('Export Full CSV'),
+                  ),
+                  if (state.failedLogs.isNotEmpty)
+                    const PopupMenuItem(
+                      value: CampaignCsvExportScope.unsuccessful,
+                      child: Text('Export Unsuccessful CSV'),
+                    ),
+                ],
+              ),
+          ],
+        ),
         body: state.isLoading && campaign == null
             ? const LoadingView(message: 'Loading campaign report...')
             : campaign == null
