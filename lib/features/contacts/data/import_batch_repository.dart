@@ -1,0 +1,91 @@
+import 'package:bulk_sms/core/database/app_database.dart';
+import 'package:bulk_sms/features/contacts/models/import_batch.dart';
+
+/// Repository for [ImportBatch] records and batch-level delivery statistics.
+class ImportBatchRepository {
+  /// Creates an [ImportBatchRepository].
+  const ImportBatchRepository(this._appDatabase);
+
+  final AppDatabase _appDatabase;
+
+  /// Inserts a new [batch] and returns the persisted record with its ID.
+  Future<ImportBatch> insert(ImportBatch batch) {
+    return guardDbCall('insert import batch', () async {
+      final db = await _appDatabase.database;
+      final id = await db.insert('import_batches', batch.toMap());
+      return batch.copyWith(id: id);
+    });
+  }
+
+  /// Finds an import batch by [id], or returns `null` if not found.
+  Future<ImportBatch?> findById(int id) {
+    return guardDbCall('find import batch by id', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.query(
+        'import_batches',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        return null;
+      }
+      return ImportBatch.fromMap(rows.first);
+    });
+  }
+
+  /// Lists all import batches ordered newest-first.
+  Future<List<ImportBatch>> getAll() {
+    return guardDbCall('list import batches', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.query(
+        'import_batches',
+        orderBy: 'created_at DESC, id DESC',
+      );
+      return rows.map(ImportBatch.fromMap).toList(growable: false);
+    });
+  }
+
+  /// Updates the [importedCount] for batch [id].
+  Future<int> updateImportedCount(int id, int importedCount) {
+    return guardDbCall('update import batch count', () async {
+      final db = await _appDatabase.database;
+      return db.update(
+        'import_batches',
+        {'imported_count': importedCount},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
+  /// Computes sent and successful (`sent` or `delivered`) counts for [batchId],
+  /// including archived contacts so history stays intact.
+  Future<DeliveryCounts> getDeliveryCounts(int batchId) {
+    return guardDbCall('compute batch delivery counts', () async {
+      final db = await _appDatabase.database;
+      final rows = await db.rawQuery(
+        '''
+        SELECT
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sending', 'sent', 'delivered', 'failed') THEN 1
+            ELSE 0
+          END), 0) AS sent_count,
+          COALESCE(SUM(CASE
+            WHEN sl.status IN ('sent', 'delivered') THEN 1
+            ELSE 0
+          END), 0) AS successful_count
+        FROM contacts c
+        LEFT JOIN send_logs sl ON sl.contact_id = c.id
+        WHERE c.import_batch_id = ?
+        ''',
+        [batchId],
+      );
+      final row = rows.first;
+      return DeliveryCounts(
+        sentCount: (row['sent_count'] as int?) ?? 0,
+        successfulCount: (row['successful_count'] as int?) ?? 0,
+      );
+    });
+  }
+}
