@@ -38,12 +38,18 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
   }
 
   Future<void> _confirmAndCancel() async {
+    final reportState = ref.read(campaignReportControllerProvider);
+    if (reportState.isBusy) {
+      return;
+    }
+    final pendingCount = reportState.counts.pending;
     final confirmed = await showConfirmDialog(
       context,
       title: 'Cancel campaign?',
       message:
-          'Remaining pending messages will be marked cancelled and cannot be resumed.',
+          '$pendingCount pending message(s) will be marked cancelled and cannot be resumed. Any message already handed to Android cannot be recalled.',
       confirmLabel: 'Cancel Campaign',
+      cancelLabel: 'Keep',
       isDestructive: true,
     );
     if (confirmed && mounted) {
@@ -311,9 +317,9 @@ class _ProgressHeaderCard extends StatelessWidget {
     final completed = counts.successful + counts.failed;
     final progress = counts.total > 0 ? completed / counts.total : 0.0;
     final isRunning = campaign.status == CampaignStatus.running;
-    final isPaused =
-        campaign.status == CampaignStatus.paused ||
-        campaign.status == CampaignStatus.draft;
+    final isPaused = campaign.status == CampaignStatus.paused;
+    final isDraft = campaign.status == CampaignStatus.draft;
+    final canCancel = isRunning || isPaused;
 
     return Card(
       margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -357,7 +363,7 @@ class _ProgressHeaderCard extends StatelessWidget {
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ],
-            if (isRunning || isPaused) ...[
+            if (isRunning || isPaused || isDraft) ...[
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
@@ -367,15 +373,16 @@ class _ProgressHeaderCard extends StatelessWidget {
                       onPressed: state.isBusy ? null : onPause,
                       child: const Text('Pause'),
                     ),
-                  if (isPaused && counts.pending > 0)
+                  if ((isPaused || isDraft) && counts.pending > 0)
                     FilledButton(
                       onPressed: state.isBusy ? null : onResume,
                       child: const Text('Resume'),
                     ),
-                  TextButton(
-                    onPressed: state.isBusy ? null : onCancel,
-                    child: const Text('Cancel'),
-                  ),
+                  if (canCancel)
+                    TextButton(
+                      onPressed: state.isBusy ? null : onCancel,
+                      child: const Text('Cancel'),
+                    ),
                 ],
               ),
             ],

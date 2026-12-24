@@ -313,6 +313,92 @@ void main() {
       expect(find.text('Successful (3)'), findsOneWidget);
       expect(find.text('Unsuccessful (0)'), findsOneWidget);
       expect(find.text('Pending (0)'), findsOneWidget);
+      // Completed campaign must not show Cancel button.
+      expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'cancels paused campaign from report screen after confirmation showing pending count',
+    (tester) async {
+      late int campaignId;
+      await tester.runAsync(() async {
+        final cRepo = ContactRepository(db);
+        final c1 = await cRepo.insert(
+          const Contact(
+            name: 'Abebe',
+            phoneNumber: '+251911000021',
+            createdAt: 1,
+          ),
+        );
+        final c2 = await cRepo.insert(
+          const Contact(
+            name: 'Hana',
+            phoneNumber: '+251911000022',
+            createdAt: 2,
+          ),
+        );
+        final c3 = await cRepo.insert(
+          const Contact(
+            name: 'Dawit',
+            phoneNumber: '+251911000023',
+            createdAt: 3,
+          ),
+        );
+        final created = await CampaignRepository(db).createCampaignWithQueue(
+          title: 'Report Cancel Test',
+          contacts: [c1, c2, c3],
+          messageBodies: const ['Hi {name}'],
+          simMode: SimMode.single,
+          sims: [bridge.sims.first],
+          delayMs: 0,
+          createdAt: 100,
+        );
+        campaignId = created.campaign.id!;
+        final logRepo = SendLogRepository(db);
+        final logs = await logRepo.findByCampaign(campaignId);
+        await logRepo.updateStatus(
+          logs[0].id!,
+          status: SendLogStatus.sent,
+          sentAt: 500,
+        );
+        await CampaignRepository(
+          db,
+        ).updateStatus(campaignId, CampaignStatus.paused);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            smsBridgeProvider.overrideWithValue(bridge),
+            smsPermissionServiceProvider.overrideWithValue(
+              SmsPermissionService(_WidgetPermGateway()),
+            ),
+            queueClockProvider.overrideWithValue(_WidgetClock()),
+          ],
+          child: MaterialApp(
+            home: CampaignReportScreen(campaignId: campaignId),
+          ),
+        ),
+      );
+      await _pumpUntilLoaded(tester, find.text('Report Cancel Test'));
+
+      expect(find.widgetWithText(TextButton, 'Cancel'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Cancel campaign?'), findsOneWidget);
+      expect(find.textContaining('2 pending message(s)'), findsOneWidget);
+
+      await tester.tap(find.text('Cancel Campaign'));
+      await _pumpUntilLoaded(tester, find.text('CANCELLED'));
+
+      expect(find.text('CANCELLED'), findsOneWidget);
+      expect(find.text('Successful (1)'), findsOneWidget);
+      expect(find.text('Pending (0)'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
+      expect(bridge.dispatched, isEmpty);
     },
   );
 }

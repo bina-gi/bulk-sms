@@ -1,10 +1,11 @@
 import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
+import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/services/campaign_csv_exporter.dart';
 import 'package:bulk_sms/features/campaigns/widgets/status_badge.dart';
 import 'package:flutter/material.dart';
 
 /// Clean, left-aligned campaign history card with a colored [StatusBadge],
-/// muted timestamp/SIM metadata, CSV export action, and single-line colored counts.
+/// muted timestamp/SIM metadata, CSV export & cancel actions, and single-line colored counts.
 class CampaignCard extends StatelessWidget {
   /// Creates a [CampaignCard].
   const CampaignCard({
@@ -12,7 +13,9 @@ class CampaignCard extends StatelessWidget {
     required this.item,
     required this.onTap,
     required this.onExport,
+    this.onCancel,
     this.isExporting = false,
+    this.isCancelling = false,
   });
 
   /// Campaign metadata and query-computed counts.
@@ -24,8 +27,14 @@ class CampaignCard extends StatelessWidget {
   /// Invoked when selecting an export scope from the overflow menu.
   final ValueChanged<CampaignCsvExportScope>? onExport;
 
+  /// Invoked when tapping Cancel on a running or paused campaign.
+  final VoidCallback? onCancel;
+
   /// Disables the export menu while an export is already running.
   final bool isExporting;
+
+  /// Disables Cancel while cancellation is in progress.
+  final bool isCancelling;
 
   @override
   Widget build(BuildContext context) {
@@ -33,6 +42,10 @@ class CampaignCard extends StatelessWidget {
     final colors = theme.colorScheme;
     final isDark = theme.brightness == Brightness.dark;
     final campaign = item.campaign;
+    final canCancel =
+        onCancel != null &&
+        (campaign.status == CampaignStatus.running ||
+            campaign.status == CampaignStatus.paused);
     final simLabel = campaign.simLabel.isNotEmpty
         ? campaign.simLabel
         : campaign.simMode.dbValue;
@@ -94,10 +107,27 @@ class CampaignCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (canCancel) ...[
+                    const SizedBox(width: 4),
+                    TextButton(
+                      onPressed: isCancelling ? null : onCancel,
+                      style: TextButton.styleFrom(
+                        foregroundColor: colors.error,
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: Size.zero,
+                      ),
+                      child: const Text('Cancel'),
+                    ),
+                  ],
                   const SizedBox(width: 4),
                   SizedBox(
-                    width: 28,
-                    height: 28,
+                    width: 32,
+                    height: 32,
                     child: PopupMenuButton<CampaignCsvExportScope>(
                       tooltip: 'Export CSV',
                       enabled: !isExporting && onExport != null,
