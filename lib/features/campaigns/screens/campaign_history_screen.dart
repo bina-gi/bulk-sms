@@ -6,6 +6,7 @@ import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_history_controller.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_report_screen.dart';
 import 'package:bulk_sms/features/campaigns/services/campaign_csv_exporter.dart';
+import 'package:bulk_sms/features/campaigns/widgets/campaign_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -101,52 +102,13 @@ class CampaignHistoryScreen extends ConsumerWidget {
             itemBuilder: (context, index) {
               final item = state.items[index];
               final campaign = item.campaign;
-              final simPart = campaign.simLabel.isNotEmpty
-                  ? campaign.simLabel
-                  : campaign.simMode.dbValue;
-              return Card(
-                margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: ListTile(
-                  onTap: campaign.id == null
-                      ? null
-                      : () => _openReport(context, ref, campaign.id!),
-                  title: Text(
-                    campaign.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const SizedBox(height: 2),
-                      Text(
-                        '${_formatDateTime(campaign.createdAt)} • $simPart • ${campaign.status.dbValue.toUpperCase()}',
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Total: ${item.totalCount} • Successful: ${item.successfulCount} • Unsuccessful: ${item.unsuccessfulCount}',
-                      ),
-                    ],
-                  ),
-                  isThreeLine: true,
-                  trailing: PopupMenuButton<CampaignCsvExportScope>(
-                    tooltip: 'Export CSV',
-                    enabled: !state.isExporting,
-                    onSelected: (scope) =>
-                        _exportCampaign(context, ref, item, scope),
-                    itemBuilder: (context) => [
-                      const PopupMenuItem(
-                        value: CampaignCsvExportScope.full,
-                        child: Text('Export Full CSV'),
-                      ),
-                      if (item.unsuccessfulCount > 0)
-                        const PopupMenuItem(
-                          value: CampaignCsvExportScope.unsuccessful,
-                          child: Text('Export Unsuccessful CSV'),
-                        ),
-                    ],
-                  ),
-                ),
+              return CampaignCard(
+                item: item,
+                isExporting: state.isExporting,
+                onTap: campaign.id == null
+                    ? null
+                    : () => _openReport(context, ref, campaign.id!),
+                onExport: (scope) => _exportCampaign(context, ref, item, scope),
               );
             },
           );
@@ -154,11 +116,4 @@ class CampaignHistoryScreen extends ConsumerWidget {
       ),
     );
   }
-}
-
-String _formatDateTime(int epochMs) {
-  final local = DateTime.fromMillisecondsSinceEpoch(epochMs).toLocal();
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${local.year}-${two(local.month)}-${two(local.day)} '
-      '${two(local.hour)}:${two(local.minute)}';
 }

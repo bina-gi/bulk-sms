@@ -132,10 +132,8 @@ void main() {
       await _pumpUntilFound(tester, find.text('Eid Greeting'));
 
       expect(find.text('Eid Greeting'), findsOneWidget);
-      expect(
-        find.text('Total: 2 • Successful: 1 • Unsuccessful: 1'),
-        findsOneWidget,
-      );
+      expect(find.text('Completed'), findsOneWidget);
+      expect(find.text('Tot 2 · OK 1 · Fail 1'), findsOneWidget);
       expect(find.textContaining('SIM 1 (Ethio)'), findsOneWidget);
 
       // Export Unsuccessful CSV from menu.
