@@ -347,7 +347,7 @@ void main() {
       await tester.tap(find.text('Start Sending').last);
       for (var i = 0; i < 60; i++) {
         if (find.byType(CampaignReportScreen).evaluate().isNotEmpty &&
-            find.text('PAUSED').evaluate().isNotEmpty) {
+            find.text('Paused').evaluate().isNotEmpty) {
           break;
         }
         await tester.runAsync(
@@ -358,11 +358,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(CampaignReportScreen), findsOneWidget);
-      expect(find.text('PAUSED'), findsOneWidget);
-      expect(
-        find.text('Sent: 1 • Failed: 0 • Pending: 1 (2 total)'),
-        findsOneWidget,
-      );
+      expect(find.text('Paused'), findsOneWidget);
+      expect(find.text('Tot 2 · OK 1 · Fail 0'), findsOneWidget);
+      expect(find.text('Pending: 1 · Cancelled: 0'), findsOneWidget);
     },
   );
 }

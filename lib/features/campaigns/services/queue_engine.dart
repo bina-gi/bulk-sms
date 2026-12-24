@@ -796,6 +796,9 @@ class QueueEngine {
   }
 
   Future<void> _cancellableDelay(Duration duration) async {
+    if (_disposed || _pauseRequested || _cancelRequested) {
+      return;
+    }
     final interrupt = Completer<void>();
     _delayInterrupt = interrupt;
     final clock = _clock;
