@@ -219,6 +219,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('1.1.0+2'), findsOneWidget);
 
+      await tester.ensureVisible(find.text('Made by Biniyam'));
+      await tester.pumpAndSettle();
+      expect(find.text('Made by Biniyam'), findsOneWidget);
+      expect(find.text('https://github.com/bina-gi'), findsOneWidget);
+
       // Clear All Data opens typed confirmation dialog requiring 'DELETE'.
       final clearBtn = find.text('Clear All Data');
       await tester.ensureVisible(clearBtn);

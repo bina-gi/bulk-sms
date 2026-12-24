@@ -3,6 +3,7 @@ import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/features/settings/data/settings_repository.dart';
 import 'package:bulk_sms/features/settings/screens/settings_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Application settings, permissions overview, daily quota meter, database
@@ -305,6 +306,28 @@ class SettingsScreen extends ConsumerWidget {
               leading: const Icon(Icons.verified_outlined),
               title: const Text('App Version'),
               subtitle: Text(state.appVersion),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.code_outlined),
+              title: const Text('Made by Biniyam'),
+              subtitle: const Text('https://github.com/bina-gi'),
+              trailing: const Icon(Icons.copy_outlined, size: 18),
+              onTap: () async {
+                await Clipboard.setData(
+                  const ClipboardData(text: 'https://github.com/bina-gi'),
+                );
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('GitHub profile URL copied to clipboard.'),
+                  ),
+                );
+              },
             ),
           ),
         ],
