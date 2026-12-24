@@ -403,6 +403,7 @@ void main() {
       expect(find.text('Successful (1)'), findsOneWidget);
       expect(find.text('Pending (0)'), findsOneWidget);
       expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
+      expect(find.text('Resend'), findsOneWidget);
       expect(bridge.dispatched, isEmpty);
     },
   );

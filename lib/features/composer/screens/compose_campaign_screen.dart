@@ -1,3 +1,4 @@
+import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
@@ -190,6 +191,19 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
   }
 
   Future<void> _editRecipients(ComposeCampaignState state) async {
+    List<Contact> allContacts;
+    try {
+      allContacts = await ref.read(contactRepositoryProvider).getAll();
+    } catch (_) {
+      allContacts = state.contacts;
+    }
+    if (allContacts.isEmpty) {
+      allContacts = state.contacts;
+    }
+    if (!mounted) {
+      return;
+    }
+
     final keptIds = state.contacts.map((c) => c.id).whereType<int>().toSet();
     final updated = await showDialog<List<Contact>>(
       context: context,
@@ -200,9 +214,9 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
             width: double.maxFinite,
             height: 320,
             child: ListView.builder(
-              itemCount: state.contacts.length,
+              itemCount: allContacts.length,
               itemBuilder: (context, index) {
-                final contact = state.contacts[index];
+                final contact = allContacts[index];
                 final id = contact.id!;
                 final label = contact.name.isNotEmpty
                     ? contact.name
@@ -233,7 +247,7 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
             ),
             FilledButton(
               onPressed: () {
-                final next = state.contacts
+                final next = allContacts
                     .where((c) => c.id != null && keptIds.contains(c.id))
                     .toList(growable: false);
                 Navigator.of(dialogContext).pop(next);
@@ -282,7 +296,8 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
                 avatar: const Icon(Icons.people_outline, size: 18),
                 label: Text('$displayRecipientCount Contacts Selected'),
               ),
-              if (!state.isLoading && state.contacts.isNotEmpty)
+              if (!state.isLoading &&
+                  (state.isResend || state.contacts.isNotEmpty))
                 TextButton.icon(
                   onPressed: state.isSubmitting
                       ? null
