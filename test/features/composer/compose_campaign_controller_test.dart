@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -289,7 +290,7 @@ void main() {
       final dummyLog = (await SendLogRepository(
         db,
       ).findByCampaign(dummyCamp.campaign.id!)).first;
-      for (var i = 0; i < 97; i++) {
+      for (var i = 0; i < kDailySmsLimit - 3; i++) {
         await SendAttemptRepository(db).insert(
           SendAttempt(
             logId: dummyLog.id!,
@@ -319,6 +320,7 @@ void main() {
       // 2 contacts * 2 messages = 4 queued messages > 3 remaining today.
       expect(state.totalQueuedMessages, 4);
       expect(state.totalEstimatedSegments, 4);
+      expect(state.dailyLimit, 500);
       expect(state.remainingDailyAllowance, 3);
       expect(state.exceedsDailyAllowance, isTrue);
 
@@ -393,6 +395,66 @@ void main() {
 
       // Let the QueueEngine finish dispatching before tearDown closes the DB.
       await container.read(queueEngineProvider).pause();
+    },
+  );
+
+  test(
+    'prefills editable title, messages, SIM mode, delay, and recipients for resend',
+    () async {
+      final contactRepo = ContactRepository(db);
+      final c1 = await contactRepo.insert(
+        const Contact(
+          name: 'Abebe',
+          phoneNumber: '+251911223344',
+          createdAt: 100,
+        ),
+      );
+      final c2 = await contactRepo.insert(
+        const Contact(
+          name: 'Hana',
+          phoneNumber: '+251922334455',
+          createdAt: 101,
+        ),
+      );
+
+      final container = createContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(composeCampaignControllerProvider.notifier);
+
+      await ctrl.initialize(
+        {c1.id!, c2.id!},
+        prefill: const ComposePrefill(
+          title: 'Original Promo',
+          messageBodies: ['Hello {name}', 'Follow-up'],
+          simMode: SimMode.alternate,
+          delaySeconds: 7,
+          excludedArchivedCount: 2,
+        ),
+      );
+
+      var state = container.read(composeCampaignControllerProvider);
+      expect(state.title, 'Original Promo');
+      expect(state.messages.map((m) => m.body).toList(), [
+        'Hello {name}',
+        'Follow-up',
+      ]);
+      expect(state.simMode, SimMode.alternate);
+      expect(state.delaySeconds, 7);
+      expect(state.excludedArchivedCount, 2);
+      expect(state.isResend, isTrue);
+      expect(state.contacts.map((c) => c.id).toSet(), {c1.id, c2.id});
+
+      // All prefilled fields remain editable.
+      ctrl.setTitle('Original Promo Round 2');
+      ctrl.updateMessageBody(1, 'Edited follow-up');
+      ctrl.setDelaySeconds(4);
+      ctrl.setRecipients([c1]);
+
+      state = container.read(composeCampaignControllerProvider);
+      expect(state.title, 'Original Promo Round 2');
+      expect(state.messages[1].body, 'Edited follow-up');
+      expect(state.delaySeconds, 4);
+      expect(state.recipientCount, 1);
     },
   );
 }

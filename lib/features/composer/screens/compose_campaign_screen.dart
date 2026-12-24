@@ -1,19 +1,28 @@
+import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_report_screen.dart';
 import 'package:bulk_sms/features/composer/controllers/compose_campaign_controller.dart';
+import 'package:bulk_sms/features/contacts/models/contact.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Multi-message composer, SIM picker, delay control, and preflight summary.
 class ComposeCampaignScreen extends ConsumerStatefulWidget {
   /// Creates a [ComposeCampaignScreen].
-  const ComposeCampaignScreen({super.key, required this.selectedContactIds});
+  const ComposeCampaignScreen({
+    super.key,
+    required this.selectedContactIds,
+    this.prefill,
+  });
 
-  /// Contact IDs selected from the Contacts directory.
+  /// Contact IDs selected from the Contacts directory or a Resend flow.
   final Set<int> selectedContactIds;
+
+  /// Optional editable prefill parameters when resending a finished campaign.
+  final ComposePrefill? prefill;
 
   @override
   ConsumerState<ComposeCampaignScreen> createState() =>
@@ -31,7 +40,7 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
       if (mounted) {
         ref
             .read(composeCampaignControllerProvider.notifier)
-            .initialize(widget.selectedContactIds);
+            .initialize(widget.selectedContactIds, prefill: widget.prefill);
       }
     });
   }
@@ -112,11 +121,14 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
     final allowanceWarning = state.exceedsDailyAllowance
         ? '\n\nDaily cap warning: only ${state.remainingDailyAllowance} SMS remain today. The rest will wait until resumed tomorrow.'
         : '';
+    final resendWarning = state.isResend
+        ? '\n\nResend warning: recipients may receive these messages again.'
+        : '';
     final confirmed = await showConfirmDialog(
       context,
       title: 'Start campaign?',
       message:
-          'Queue ${state.totalQueuedMessages} message(s) (${state.totalEstimatedSegments} segment(s)) for ${state.recipientCount} contact(s)?$allowanceWarning',
+          'Queue ${state.totalQueuedMessages} message(s) (${state.totalEstimatedSegments} segment(s)) for ${state.recipientCount} contact(s)?$resendWarning$allowanceWarning',
       confirmLabel: 'Start Sending',
     );
     if (!confirmed || !mounted) {
@@ -178,6 +190,81 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
     );
   }
 
+  Future<void> _editRecipients(ComposeCampaignState state) async {
+    List<Contact> allContacts;
+    try {
+      allContacts = await ref.read(contactRepositoryProvider).getAll();
+    } catch (_) {
+      allContacts = state.contacts;
+    }
+    if (allContacts.isEmpty) {
+      allContacts = state.contacts;
+    }
+    if (!mounted) {
+      return;
+    }
+
+    final keptIds = state.contacts.map((c) => c.id).whereType<int>().toSet();
+    final updated = await showDialog<List<Contact>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text('Recipients (${keptIds.length})'),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 320,
+            child: ListView.builder(
+              itemCount: allContacts.length,
+              itemBuilder: (context, index) {
+                final contact = allContacts[index];
+                final id = contact.id!;
+                final label = contact.name.isNotEmpty
+                    ? contact.name
+                    : contact.phoneNumber;
+                return CheckboxListTile(
+                  value: keptIds.contains(id),
+                  title: Text(label),
+                  subtitle: contact.name.isNotEmpty
+                      ? Text(contact.phoneNumber)
+                      : null,
+                  onChanged: (checked) {
+                    setDialogState(() {
+                      if (checked ?? false) {
+                        keptIds.add(id);
+                      } else {
+                        keptIds.remove(id);
+                      }
+                    });
+                  },
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final next = allContacts
+                    .where((c) => c.id != null && keptIds.contains(c.id))
+                    .toList(growable: false);
+                Navigator.of(dialogContext).pop(next);
+              },
+              child: const Text('Apply'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (updated != null && mounted) {
+      ref
+          .read(composeCampaignControllerProvider.notifier)
+          .setRecipients(updated);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(composeCampaignControllerProvider);
@@ -200,13 +287,61 @@ class _ComposeCampaignScreenState extends ConsumerState<ComposeCampaignScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Chip(
-              avatar: const Icon(Icons.people_outline, size: 18),
-              label: Text('$displayRecipientCount Contacts Selected'),
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Chip(
+                avatar: const Icon(Icons.people_outline, size: 18),
+                label: Text('$displayRecipientCount Contacts Selected'),
+              ),
+              if (!state.isLoading &&
+                  (state.isResend || state.contacts.isNotEmpty))
+                TextButton.icon(
+                  onPressed: state.isSubmitting
+                      ? null
+                      : () => _editRecipients(state),
+                  icon: const Icon(Icons.edit_outlined, size: 18),
+                  label: const Text('Edit Recipients'),
+                ),
+            ],
           ),
+          if (state.isResend || state.excludedArchivedCount > 0) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.info_outline,
+                    color: Theme.of(context).colorScheme.onSecondaryContainer,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      [
+                        if (state.isResend)
+                          'Resend warning: recipients may receive these messages again.',
+                        if (state.excludedArchivedCount > 0)
+                          '${state.excludedArchivedCount} archived contact(s) excluded.',
+                      ].join(' '),
+                      style: TextStyle(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.onSecondaryContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           TextField(
             controller: _titleController,

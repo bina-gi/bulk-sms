@@ -132,10 +132,8 @@ void main() {
       await _pumpUntilFound(tester, find.text('Eid Greeting'));
 
       expect(find.text('Eid Greeting'), findsOneWidget);
-      expect(
-        find.text('Total: 2 • Successful: 1 • Unsuccessful: 1'),
-        findsOneWidget,
-      );
+      expect(find.text('Completed'), findsOneWidget);
+      expect(find.text('Tot 2 · OK 1 · Fail 1'), findsOneWidget);
       expect(find.textContaining('SIM 1 (Ethio)'), findsOneWidget);
 
       // Export Unsuccessful CSV from menu.
@@ -154,12 +152,100 @@ void main() {
       expect(saveGateway.lastFileName, 'eid_greeting_unsuccessful.csv');
       expect(saveGateway.lastBytes!.sublist(0, 3), [0xEF, 0xBB, 0xBF]);
 
+      // Completed campaign must not show Cancel button on card.
+      expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
+
       // Tap card to open CampaignReportScreen.
       await tester.tap(find.text('Eid Greeting'));
       await _pumpUntilFound(tester, find.byType(CampaignReportScreen));
       expect(find.byType(CampaignReportScreen), findsOneWidget);
       expect(find.text('Successful (1)'), findsOneWidget);
       expect(find.text('Unsuccessful (1)'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'cancels paused campaign from card after confirmation showing pending count',
+    (tester) async {
+      late int campaignId;
+      await tester.runAsync(() async {
+        final contactRepo = ContactRepository(db);
+        final c1 = await contactRepo.insert(
+          const Contact(
+            name: 'Abebe',
+            phoneNumber: '+251911000011',
+            createdAt: 10,
+          ),
+        );
+        final c2 = await contactRepo.insert(
+          const Contact(
+            name: 'Hana',
+            phoneNumber: '+251911000012',
+            createdAt: 11,
+          ),
+        );
+        final c3 = await contactRepo.insert(
+          const Contact(
+            name: 'Dawit',
+            phoneNumber: '+251911000013',
+            createdAt: 12,
+          ),
+        );
+        final created = await CampaignRepository(db).createCampaignWithQueue(
+          title: 'Paused Card Campaign',
+          contacts: [c1, c2, c3],
+          messageBodies: const ['Hello'],
+          simMode: SimMode.single,
+          sims: const [
+            SimInfo(
+              subscriptionId: 1,
+              slotIndex: 0,
+              carrierName: 'Ethio',
+              displayName: 'Ethio',
+            ),
+          ],
+          delayMs: 3000,
+          createdAt: DateTime(2026, 8, 10, 9, 15).millisecondsSinceEpoch,
+        );
+        campaignId = created.campaign.id!;
+        final logRepo = SendLogRepository(db);
+        final logs = await logRepo.findByCampaign(campaignId);
+        await logRepo.updateStatus(
+          logs[0].id!,
+          status: SendLogStatus.sent,
+          sentAt: 1000,
+        );
+        await CampaignRepository(
+          db,
+        ).updateStatus(campaignId, CampaignStatus.paused);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            csvSaveGatewayProvider.overrideWithValue(saveGateway),
+          ],
+          child: const MaterialApp(home: CampaignHistoryScreen()),
+        ),
+      );
+      await _pumpUntilFound(tester, find.text('Paused Card Campaign'));
+
+      final cancelButton = find.widgetWithText(TextButton, 'Cancel');
+      expect(cancelButton, findsOneWidget);
+
+      await tester.tap(cancelButton);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Cancel campaign?'), findsOneWidget);
+      expect(find.textContaining('2 pending message(s)'), findsOneWidget);
+
+      await tester.tap(find.text('Cancel Campaign'));
+      await _pumpUntilFound(tester, find.text('Cancelled'));
+
+      expect(find.text('Cancelled'), findsOneWidget);
+      expect(find.text('Tot 3 · OK 1 · Fail 0'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
     },
   );
 }

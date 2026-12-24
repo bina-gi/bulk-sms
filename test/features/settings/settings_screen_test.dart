@@ -194,7 +194,7 @@ void main() {
       await _pumpUntilLoaded(tester, find.text('Denied'));
 
       expect(find.text('Default Send Delay'), findsOneWidget);
-      expect(find.text("Today's usage: 0 / 100"), findsOneWidget);
+      expect(find.text("Today's usage: 0 / 500"), findsOneWidget);
       expect(find.text('Denied'), findsOneWidget);
       expect(find.text('Granted'), findsNWidgets(2));
 

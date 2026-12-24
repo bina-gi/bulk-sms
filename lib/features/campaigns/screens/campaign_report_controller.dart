@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
+import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
@@ -40,14 +42,18 @@ final class CampaignReportState {
   const CampaignReportState({
     this.campaignId,
     this.campaign,
+    this.messages = const [],
     this.counts = const CampaignLogCounts(),
+    this.detailLogs = const [],
+    this.activeFilter = CampaignLogFilter.all,
+    this.searchQuery = '',
     this.successfulLogs = const [],
     this.failedLogs = const [],
     this.pendingLogs = const [],
     this.selectedFailedIds = const {},
     this.availableSims = const [],
-    this.remainingDailyAllowance = 100,
-    this.dailyLimit = 100,
+    this.remainingDailyAllowance = kDailySmsLimit,
+    this.dailyLimit = kDailySmsLimit,
     this.pauseReason,
     this.pauseMessage,
     this.isLoading = true,
@@ -61,8 +67,20 @@ final class CampaignReportState {
   /// Latest persisted campaign metadata.
   final Campaign? campaign;
 
+  /// Ordered message templates attached to [campaign].
+  final List<CampaignMessage> messages;
+
   /// Aggregated status counts.
   final CampaignLogCounts counts;
+
+  /// Filtered recipient rows with message order for the detail list.
+  final List<CampaignLogDetail> detailLogs;
+
+  /// Currently selected status filter chip.
+  final CampaignLogFilter activeFilter;
+
+  /// Active recipient name/number search filter.
+  final String searchQuery;
 
   /// Rows with status `sent` or `delivered`.
   final List<SendLog> successfulLogs;
@@ -82,7 +100,7 @@ final class CampaignReportState {
   /// Remaining send attempts today (`dailyLimit - attemptsToday`).
   final int remainingDailyAllowance;
 
-  /// Daily send cap (`100`).
+  /// Daily send cap ([kDailySmsLimit]).
   final int dailyLimit;
 
   /// Pause reason from `QueueEngine`, if applicable.
@@ -116,7 +134,11 @@ final class CampaignReportState {
   CampaignReportState copyWith({
     int? campaignId,
     Campaign? campaign,
+    List<CampaignMessage>? messages,
     CampaignLogCounts? counts,
+    List<CampaignLogDetail>? detailLogs,
+    CampaignLogFilter? activeFilter,
+    String? searchQuery,
     List<SendLog>? successfulLogs,
     List<SendLog>? failedLogs,
     List<SendLog>? pendingLogs,
@@ -136,7 +158,11 @@ final class CampaignReportState {
     return CampaignReportState(
       campaignId: campaignId ?? this.campaignId,
       campaign: campaign ?? this.campaign,
+      messages: messages ?? this.messages,
       counts: counts ?? this.counts,
+      detailLogs: detailLogs ?? this.detailLogs,
+      activeFilter: activeFilter ?? this.activeFilter,
+      searchQuery: searchQuery ?? this.searchQuery,
       successfulLogs: successfulLogs ?? this.successfulLogs,
       failedLogs: failedLogs ?? this.failedLogs,
       pendingLogs: pendingLogs ?? this.pendingLogs,
@@ -233,8 +259,16 @@ class CampaignReportController extends Notifier<CampaignReportState> {
       final engine = ref.read(queueEngineProvider);
 
       final campaign = await campaignRepo.findById(campaignId);
+      final messages = campaign == null
+          ? const <CampaignMessage>[]
+          : await campaignRepo.getMessages(campaignId);
       final allLogs = await sendLogRepo.findByCampaign(campaignId);
       final counts = await sendLogRepo.getCampaignCounts(campaignId);
+      final detailLogs = await sendLogRepo.queryCampaignDetailLogs(
+        campaignId: campaignId,
+        filter: state.activeFilter,
+        searchQuery: state.searchQuery,
+      );
       final usedToday = await engine.getAttemptsTodayCount();
       final sims = await _loadAvailableSimsSafe();
 
@@ -270,7 +304,9 @@ class CampaignReportController extends Notifier<CampaignReportState> {
 
       state = state.copyWith(
         campaign: campaign,
+        messages: messages,
         counts: counts,
+        detailLogs: detailLogs,
         successfulLogs: successful,
         failedLogs: failed,
         pendingLogs: pending,
@@ -292,6 +328,52 @@ class CampaignReportController extends Notifier<CampaignReportState> {
         isLoading: false,
         errorMessage: AppException.from(error).message,
       );
+    }
+  }
+
+  /// Changes the active recipient [filter] and reloads matching detail rows.
+  Future<void> setFilter(CampaignLogFilter filter) async {
+    if (state.activeFilter == filter) {
+      return;
+    }
+    state = state.copyWith(activeFilter: filter);
+    await _reloadDetailLogs();
+  }
+
+  /// Updates the recipient [query] and reloads matching detail rows.
+  Future<void> setSearchQuery(String query) async {
+    if (state.searchQuery == query) {
+      return;
+    }
+    state = state.copyWith(searchQuery: query);
+    await _reloadDetailLogs();
+  }
+
+  Future<void> _reloadDetailLogs() async {
+    final campaignId = state.campaignId;
+    if (campaignId == null) {
+      return;
+    }
+    final requestedFilter = state.activeFilter;
+    final requestedQuery = state.searchQuery;
+    try {
+      final rows = await ref
+          .read(sendLogRepositoryProvider)
+          .queryCampaignDetailLogs(
+            campaignId: campaignId,
+            filter: requestedFilter,
+            searchQuery: requestedQuery,
+          );
+      if (!ref.mounted ||
+          state.activeFilter != requestedFilter ||
+          state.searchQuery != requestedQuery) {
+        return;
+      }
+      state = state.copyWith(detailLogs: rows);
+    } catch (error) {
+      if (ref.mounted) {
+        state = state.copyWith(errorMessage: AppException.from(error).message);
+      }
     }
   }
 
@@ -377,6 +459,25 @@ class CampaignReportController extends Notifier<CampaignReportState> {
       if (ref.mounted) {
         state = state.copyWith(isBusy: false);
       }
+    }
+  }
+
+  /// Loads active/archived recipient counts for resending this finished
+  /// campaign (`SPEC`/`feat(campaigns): add resend`).
+  Future<CampaignResendSummary?> prepareResendSummary() async {
+    final campaignId = state.campaignId;
+    if (campaignId == null) {
+      return null;
+    }
+    try {
+      return await ref
+          .read(campaignRepositoryProvider)
+          .getResendSummary(campaignId);
+    } catch (error) {
+      if (ref.mounted) {
+        state = state.copyWith(errorMessage: AppException.from(error).message);
+      }
+      return null;
     }
   }
 

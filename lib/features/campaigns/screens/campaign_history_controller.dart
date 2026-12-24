@@ -15,6 +15,7 @@ final class CampaignHistoryState {
     this.items = const [],
     this.isLoading = true,
     this.isExporting = false,
+    this.cancellingCampaignIds = const {},
     this.error,
   });
 
@@ -27,6 +28,9 @@ final class CampaignHistoryState {
   /// True while exporting a CSV report (blocks concurrent export taps).
   final bool isExporting;
 
+  /// Campaign IDs currently being cancelled (blocks duplicate taps).
+  final Set<int> cancellingCampaignIds;
+
   /// Last error encountered while loading or exporting.
   final AppException? error;
 
@@ -35,6 +39,7 @@ final class CampaignHistoryState {
     List<CampaignHistoryItem>? items,
     bool? isLoading,
     bool? isExporting,
+    Set<int>? cancellingCampaignIds,
     AppException? error,
     bool clearError = false,
   }) {
@@ -42,6 +47,8 @@ final class CampaignHistoryState {
       items: items ?? this.items,
       isLoading: isLoading ?? this.isLoading,
       isExporting: isExporting ?? this.isExporting,
+      cancellingCampaignIds:
+          cancellingCampaignIds ?? this.cancellingCampaignIds,
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -110,6 +117,37 @@ class CampaignHistoryController extends Notifier<CampaignHistoryState> {
     } finally {
       if (ref.mounted) {
         state = state.copyWith(isExporting: false);
+      }
+    }
+  }
+
+  /// Cancels an ongoing (`running` or `paused`) campaign via [QueueEngine].
+  Future<void> cancelCampaign(int campaignId) async {
+    if (state.cancellingCampaignIds.contains(campaignId)) {
+      return;
+    }
+    state = state.copyWith(
+      cancellingCampaignIds: Set<int>.unmodifiable({
+        ...state.cancellingCampaignIds,
+        campaignId,
+      }),
+      clearError: true,
+    );
+    try {
+      await ref.read(queueEngineProvider).cancelCampaign(campaignId);
+      await refresh();
+    } catch (error, stackTrace) {
+      if (ref.mounted) {
+        state = state.copyWith(error: AppException.from(error, stackTrace));
+      }
+      rethrow;
+    } finally {
+      if (ref.mounted) {
+        final next = Set<int>.of(state.cancellingCampaignIds)
+          ..remove(campaignId);
+        state = state.copyWith(
+          cancellingCampaignIds: Set<int>.unmodifiable(next),
+        );
       }
     }
   }

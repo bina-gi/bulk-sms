@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -73,6 +74,41 @@ final class ComposeStartFailed extends ComposeStartOutcome {
   final String message;
 }
 
+/// Prefill payload used when opening the composer to resend a finished campaign.
+final class ComposePrefill {
+  /// Creates a [ComposePrefill].
+  const ComposePrefill({
+    required this.title,
+    required this.messageBodies,
+    required this.simMode,
+    this.simSubscriptionId,
+    required this.delaySeconds,
+    this.excludedArchivedCount = 0,
+    this.isResend = true,
+  });
+
+  /// Prefilled editable campaign title.
+  final String title;
+
+  /// Ordered editable message templates.
+  final List<String> messageBodies;
+
+  /// Prefilled SIM mode.
+  final SimMode simMode;
+
+  /// Prefilled single-SIM subscription ID when [simMode] is [SimMode.single].
+  final int? simSubscriptionId;
+
+  /// Prefilled inter-message delay in seconds.
+  final int delaySeconds;
+
+  /// Number of archived contacts excluded while building recipients.
+  final int excludedArchivedCount;
+
+  /// Whether this session is resending an earlier campaign (displays duplicate warning).
+  final bool isResend;
+}
+
 /// Immutable state driving `ComposeCampaignScreen`.
 final class ComposeCampaignState {
   /// Creates a [ComposeCampaignState].
@@ -84,8 +120,10 @@ final class ComposeCampaignState {
     this.simMode = SimMode.single,
     this.selectedSubscriptionId,
     this.delaySeconds = 3,
-    this.remainingDailyAllowance = 100,
-    this.dailyLimit = 100,
+    this.remainingDailyAllowance = kDailySmsLimit,
+    this.dailyLimit = kDailySmsLimit,
+    this.excludedArchivedCount = 0,
+    this.isResend = false,
     this.isLoading = true,
     this.isSubmitting = false,
     this.permissionStatus,
@@ -116,8 +154,14 @@ final class ComposeCampaignState {
   /// Remaining SMS attempts available in the current local calendar day.
   final int remainingDailyAllowance;
 
-  /// Configured daily send cap (`100`).
+  /// Configured daily send cap ([kDailySmsLimit]).
   final int dailyLimit;
+
+  /// Archived contacts omitted when prefilling a resend campaign.
+  final int excludedArchivedCount;
+
+  /// True when opened from a finished campaign's Resend flow.
+  final bool isResend;
 
   /// Whether initial contacts/SIM/quota loading is in progress.
   final bool isLoading;
@@ -219,6 +263,8 @@ final class ComposeCampaignState {
     int? delaySeconds,
     int? remainingDailyAllowance,
     int? dailyLimit,
+    int? excludedArchivedCount,
+    bool? isResend,
     bool? isLoading,
     bool? isSubmitting,
     SmsPermissionStatus? permissionStatus,
@@ -238,6 +284,9 @@ final class ComposeCampaignState {
       remainingDailyAllowance:
           remainingDailyAllowance ?? this.remainingDailyAllowance,
       dailyLimit: dailyLimit ?? this.dailyLimit,
+      excludedArchivedCount:
+          excludedArchivedCount ?? this.excludedArchivedCount,
+      isResend: isResend ?? this.isResend,
       isLoading: isLoading ?? this.isLoading,
       isSubmitting: isSubmitting ?? this.isSubmitting,
       permissionStatus: permissionStatus ?? this.permissionStatus,
@@ -257,9 +306,12 @@ class ComposeCampaignController extends Notifier<ComposeCampaignState> {
   @override
   ComposeCampaignState build() => const ComposeCampaignState();
 
-  /// Loads selected [selectedContactIds], default delay/title, daily quota,
-  /// and active SIM cards.
-  Future<void> initialize(Set<int> selectedContactIds) async {
+  /// Loads selected [selectedContactIds], default delay/title (or [prefill] for
+  /// resending a finished campaign), daily quota, and active SIM cards.
+  Future<void> initialize(
+    Set<int> selectedContactIds, {
+    ComposePrefill? prefill,
+  }) async {
     if (_initialized) {
       return;
     }
@@ -273,17 +325,34 @@ class ComposeCampaignController extends Notifier<ComposeCampaignState> {
     final contactRepo = ref.read(contactRepositoryProvider);
     final settingsRepo = ref.read(settingsRepositoryProvider);
 
+    final initialDrafts = prefill != null && prefill.messageBodies.isNotEmpty
+        ? [
+            for (final body in prefill.messageBodies)
+              ComposerMessageDraft(id: _nextDraftId++, body: body),
+          ]
+        : const [ComposerMessageDraft(id: 1, body: '')];
+    if (prefill == null) {
+      _nextDraftId = 2;
+    }
+
     state = state.copyWith(
-      title: _formatAutoTitle(now),
-      delaySeconds: fallbackDelay,
+      title: prefill?.title ?? _formatAutoTitle(now),
+      messages: initialDrafts,
+      simMode: prefill?.simMode ?? SimMode.single,
+      selectedSubscriptionId: prefill?.simSubscriptionId,
+      delaySeconds: (prefill?.delaySeconds ?? fallbackDelay).clamp(1, 30),
       dailyLimit: engine.dailySendLimit,
+      excludedArchivedCount: prefill?.excludedArchivedCount ?? 0,
+      isResend: prefill?.isResend ?? false,
       isLoading: true,
       clearErrorMessage: true,
     );
 
     try {
       final storedDelay = await settingsRepo.getDefaultDelaySeconds();
-      final effectiveDelay = (storedDelay ?? fallbackDelay).clamp(1, 30);
+      final effectiveDelay = prefill != null
+          ? prefill.delaySeconds.clamp(1, 30)
+          : (storedDelay ?? fallbackDelay).clamp(1, 30);
       final contacts = await contactRepo.findByIds(selectedContactIds);
       final usedToday = await engine.getAttemptsTodayCount();
       final remaining = math.max(0, engine.dailySendLimit - usedToday);
@@ -318,6 +387,14 @@ class ComposeCampaignController extends Notifier<ComposeCampaignState> {
         errorMessage: AppException.from(error).message,
       );
     }
+  }
+
+  /// Replaces the editable recipient [contacts] list.
+  void setRecipients(List<Contact> contacts) {
+    state = state.copyWith(
+      contacts: List<Contact>.unmodifiable(contacts),
+      clearErrorMessage: true,
+    );
   }
 
   /// Requests permissions if missing and refreshes active SIM cards and quota.
