@@ -5,6 +5,32 @@ import 'package:bulk_sms/features/campaigns/models/send_attempt.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
 import 'package:bulk_sms/features/campaigns/models/sms_error_code.dart';
 
+/// Filter buckets for campaign detail recipient logs (`SPEC 3.6`, `3.7`).
+enum CampaignLogFilter {
+  all('All'),
+  successful('Successful'),
+  unsuccessful('Unsuccessful'),
+  pending('Pending'),
+  cancelled('Cancelled');
+
+  const CampaignLogFilter(this.label);
+
+  /// User-facing filter chip label.
+  final String label;
+}
+
+/// Recipient send log paired with its 1-based [CampaignMessage.sequenceOrder].
+class CampaignLogDetail {
+  /// Creates a [CampaignLogDetail].
+  const CampaignLogDetail({required this.log, required this.messageOrder});
+
+  /// Persisted `send_logs` row (preserves phone/name snapshots for archived contacts).
+  final SendLog log;
+
+  /// One-based `campaign_messages.sequence_order`.
+  final int messageOrder;
+}
+
 /// Per-campaign aggregated log counts by status bucket.
 class CampaignLogCounts {
   /// Creates a [CampaignLogCounts] summary.
@@ -141,6 +167,83 @@ class SendLogRepository {
         orderBy: 'id ASC',
       );
       return rows.map(SendLog.fromMap).toList(growable: false);
+    });
+  }
+
+  /// Queries [campaignId] recipient logs joined with message sequence order,
+  /// filtered by [filter] and case-insensitive [searchQuery] on saved name or
+  /// phone snapshot (so archived contacts remain visible).
+  Future<List<CampaignLogDetail>> queryCampaignDetailLogs({
+    required int campaignId,
+    CampaignLogFilter filter = CampaignLogFilter.all,
+    String searchQuery = '',
+    int? limit,
+    int? offset,
+  }) {
+    return guardDbCall('query campaign detail logs', () async {
+      final db = await _appDatabase.database;
+      final clauses = <String>['sl.campaign_id = ?'];
+      final args = <Object?>[campaignId];
+
+      switch (filter) {
+        case CampaignLogFilter.all:
+          break;
+        case CampaignLogFilter.successful:
+          clauses.add(
+            "sl.status IN ('${SendLogStatus.sent.dbValue}', '${SendLogStatus.delivered.dbValue}')",
+          );
+        case CampaignLogFilter.unsuccessful:
+          clauses.add('sl.status = ?');
+          args.add(SendLogStatus.failed.dbValue);
+        case CampaignLogFilter.pending:
+          clauses.add(
+            "sl.status IN ('${SendLogStatus.pending.dbValue}', '${SendLogStatus.sending.dbValue}')",
+          );
+        case CampaignLogFilter.cancelled:
+          clauses.add('sl.status = ?');
+          args.add(SendLogStatus.cancelled.dbValue);
+      }
+
+      final trimmed = searchQuery.trim().toLowerCase();
+      if (trimmed.isNotEmpty) {
+        final escaped = trimmed
+            .replaceAll(r'\', r'\\')
+            .replaceAll('%', r'\%')
+            .replaceAll('_', r'\_');
+        final pattern = '%$escaped%';
+        clauses.add(
+          "(LOWER(sl.name_snapshot) LIKE ? ESCAPE '\\' OR LOWER(sl.phone_snapshot) LIKE ? ESCAPE '\\')",
+        );
+        args.add(pattern);
+        args.add(pattern);
+      }
+
+      final limitClause = limit != null
+          ? ' LIMIT ?${offset != null ? ' OFFSET ?' : ''}'
+          : '';
+      if (limit != null) {
+        args.add(limit);
+        if (offset != null) {
+          args.add(offset);
+        }
+      }
+
+      final rows = await db.rawQuery('''
+        SELECT sl.*, cm.sequence_order AS message_order
+        FROM send_logs sl
+        INNER JOIN campaign_messages cm ON cm.id = sl.message_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY sl.id ASC$limitClause
+        ''', args);
+
+      return rows
+          .map(
+            (row) => CampaignLogDetail(
+              log: SendLog.fromMap(row),
+              messageOrder: (row['message_order'] as int?) ?? 1,
+            ),
+          )
+          .toList(growable: false);
     });
   }
 

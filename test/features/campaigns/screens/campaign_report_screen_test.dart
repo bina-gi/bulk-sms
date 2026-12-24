@@ -229,20 +229,22 @@ void main() {
       await tester.pumpWidget(buildApp());
       await _pumpUntilLoaded(tester, find.text('July Promo'));
 
-      expect(find.text('July Promo'), findsOneWidget);
-      expect(find.text('SIM 1 (Ethio)'), findsOneWidget);
-      expect(find.text('PAUSED'), findsOneWidget);
-      expect(
-        find.text('Sent: 1 • Failed: 1 • Pending: 1 (3 total)'),
-        findsOneWidget,
-      );
+      expect(find.text('July Promo'), findsWidgets);
+      expect(find.text('Paused'), findsOneWidget);
+      expect(find.textContaining('Single SIM (SIM 1 (Ethio))'), findsOneWidget);
+      expect(find.textContaining('0s delay'), findsOneWidget);
+      expect(find.text('Hi {name}'), findsOneWidget);
+      expect(find.text('Tot 3 · OK 1 · Fail 1'), findsOneWidget);
+      expect(find.text('Pending: 1 · Cancelled: 0'), findsOneWidget);
+      expect(find.text('All (3)'), findsOneWidget);
       expect(find.text('Successful (1)'), findsOneWidget);
       expect(find.text('Unsuccessful (1)'), findsOneWidget);
       expect(find.text('Pending (1)'), findsOneWidget);
+      expect(find.text('Cancelled (0)'), findsOneWidget);
 
-      // Switch to Unsuccessful tab and inspect readable error text + duplicate confirmation gate.
+      // Filter to Unsuccessful chip and inspect readable error text + duplicate confirmation gate.
       await tester.tap(find.text('Unsuccessful (1)'));
-      await tester.pumpAndSettle();
+      await _pumpUntilLoaded(tester, find.text('Hana (+251911000002)'));
 
       expect(find.text('Hana (+251911000002)'), findsOneWidget);
       expect(
@@ -280,7 +282,7 @@ void main() {
 
       await tester.tap(find.text('Retry Now'));
       for (var i = 0; i < 60; i++) {
-        if (find.text('COMPLETED').evaluate().isNotEmpty) {
+        if (find.text('Completed').evaluate().isNotEmpty) {
           break;
         }
         await tester.runAsync(
@@ -290,7 +292,9 @@ void main() {
       }
       await tester.pumpAndSettle();
 
-      expect(find.text('COMPLETED'), findsOneWidget);
+      expect(find.text('Completed'), findsOneWidget);
+      expect(find.text('Tot 3 · OK 3 · Fail 0'), findsOneWidget);
+      expect(find.text('Pending: 0 · Cancelled: 0'), findsOneWidget);
       expect(find.text('Successful (3)'), findsOneWidget);
       expect(find.text('Unsuccessful (0)'), findsOneWidget);
       expect(find.text('Pending (0)'), findsOneWidget);
@@ -307,9 +311,9 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       await tester.pumpWidget(buildApp());
-      await _pumpUntilLoaded(tester, find.text('COMPLETED'));
+      await _pumpUntilLoaded(tester, find.text('Completed'));
 
-      expect(find.text('COMPLETED'), findsOneWidget);
+      expect(find.text('Completed'), findsOneWidget);
       expect(find.text('Successful (3)'), findsOneWidget);
       expect(find.text('Unsuccessful (0)'), findsOneWidget);
       expect(find.text('Pending (0)'), findsOneWidget);
@@ -392,13 +396,199 @@ void main() {
       expect(find.textContaining('2 pending message(s)'), findsOneWidget);
 
       await tester.tap(find.text('Cancel Campaign'));
-      await _pumpUntilLoaded(tester, find.text('CANCELLED'));
+      await _pumpUntilLoaded(tester, find.text('Cancelled'));
 
-      expect(find.text('CANCELLED'), findsOneWidget);
+      expect(find.text('Cancelled'), findsOneWidget);
       expect(find.text('Successful (1)'), findsOneWidget);
       expect(find.text('Pending (0)'), findsOneWidget);
       expect(find.widgetWithText(TextButton, 'Cancel'), findsNothing);
       expect(bridge.dispatched, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'shows ordered messages, archived contacts, search, all status filters, and handles 1,000 rows lazily',
+    (tester) async {
+      late int multiMsgCampaignId;
+      late int largeCampaignId;
+      await tester.runAsync(() async {
+        final cRepo = ContactRepository(db);
+        final c1 = await cRepo.insert(
+          const Contact(
+            name: 'Selam',
+            phoneNumber: '+251911000031',
+            createdAt: 1,
+          ),
+        );
+        final c2 = await cRepo.insert(
+          const Contact(
+            name: 'Biruk',
+            phoneNumber: '+251911000032',
+            createdAt: 2,
+          ),
+        );
+        final created = await CampaignRepository(db).createCampaignWithQueue(
+          title: 'Multi Detail',
+          contacts: [c1, c2],
+          messageBodies: const ['First hello {name}', 'Second follow-up'],
+          simMode: SimMode.alternate,
+          sims: bridge.sims,
+          delayMs: 5000,
+          createdAt: DateTime(2026, 9, 1, 10, 30).millisecondsSinceEpoch,
+        );
+        multiMsgCampaignId = created.campaign.id!;
+
+        // Archive c1 AFTER queuing -> detail view must still show c1's saved phone/name.
+        await cRepo.archive(c1.id!, deletedAtMs: 50);
+
+        final logRepo = SendLogRepository(db);
+        final logs = await logRepo.findByCampaign(multiMsgCampaignId);
+        await logRepo.updateStatus(
+          logs[0].id!,
+          status: SendLogStatus.sent,
+          sentAt: DateTime(2026, 9, 1, 10, 31).millisecondsSinceEpoch,
+        );
+        await logRepo.updateStatus(
+          logs[1].id!,
+          status: SendLogStatus.failed,
+          errorCode: SmsErrorCode.noService,
+          sentAt: DateTime(2026, 9, 1, 10, 32).millisecondsSinceEpoch,
+        );
+        await logRepo.updateStatus(
+          logs[2].id!,
+          status: SendLogStatus.cancelled,
+        );
+        await CampaignRepository(
+          db,
+        ).updateStatus(multiMsgCampaignId, CampaignStatus.paused);
+
+        // Seed 1,000-row campaign for lazy rendering check.
+        final contacts1k = <Contact>[];
+        for (var i = 0; i < 1000; i++) {
+          final suffix = (10000000 + i).toString();
+          contacts1k.add(
+            await cRepo.insert(
+              Contact(
+                name: 'User $i',
+                phoneNumber: '+2519$suffix',
+                createdAt: 100 + i,
+              ),
+            ),
+          );
+        }
+        final large = await CampaignRepository(db).createCampaignWithQueue(
+          title: 'Large 1k Campaign',
+          contacts: contacts1k,
+          messageBodies: const ['Bulk notice'],
+          simMode: SimMode.single,
+          sims: [bridge.sims.first],
+          delayMs: 3000,
+          createdAt: DateTime(2026, 9, 2, 8, 0).millisecondsSinceEpoch,
+        );
+        largeCampaignId = large.campaign.id!;
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            smsBridgeProvider.overrideWithValue(bridge),
+            smsPermissionServiceProvider.overrideWithValue(
+              SmsPermissionService(_WidgetPermGateway()),
+            ),
+            queueClockProvider.overrideWithValue(_WidgetClock()),
+          ],
+          child: MaterialApp(
+            home: CampaignReportScreen(campaignId: multiMsgCampaignId),
+          ),
+        ),
+      );
+      await _pumpUntilLoaded(tester, find.text('Messages (2)'));
+
+      // Header metadata + ordered messages + counts.
+      expect(find.textContaining('Alternate SIMs'), findsOneWidget);
+      expect(find.textContaining('5s delay'), findsOneWidget);
+      expect(find.text('Tot 4 · OK 1 · Fail 1'), findsOneWidget);
+      expect(find.text('Pending: 1 · Cancelled: 1'), findsOneWidget);
+      expect(find.text('#1'), findsOneWidget);
+      expect(find.text('First hello {name}'), findsOneWidget);
+      expect(find.text('#2'), findsOneWidget);
+      expect(find.text('Second follow-up'), findsOneWidget);
+
+      // Scroll down so both Selam rows in the lazy SliverList are visible.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -250));
+      await tester.pumpAndSettle();
+
+      // Archived contact still appears using saved phone snapshot & message order.
+      expect(find.text('Selam (+251911000031)'), findsNWidgets(2));
+      expect(find.textContaining('Msg #1 · Sent · SIM 1'), findsOneWidget);
+      expect(find.textContaining('Msg #2 · Failed · SIM 1'), findsOneWidget);
+
+      // Scroll back to filter chips before tapping filters.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 250));
+      await tester.pumpAndSettle();
+
+      // Filter by Cancelled -> only cancelled log shown.
+      await tester.ensureVisible(find.text('Cancelled (1)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancelled (1)'));
+      for (var i = 0; i < 60; i++) {
+        await tester.pump();
+        if (find.text('Selam (+251911000031)').evaluate().isEmpty &&
+            find.text('Biruk (+251911000032)').evaluate().length == 1) {
+          break;
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Biruk (+251911000032)'), findsOneWidget);
+      expect(find.text('Selam (+251911000031)'), findsNothing);
+
+      // Filter back to All and search by saved number of archived contact.
+      await tester.ensureVisible(find.text('All (4)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('All (4)'));
+      await _pumpUntilLoaded(tester, find.text('Selam (+251911000031)'));
+      await tester.enterText(find.byType(TextField), '000031');
+      for (var i = 0; i < 60; i++) {
+        await tester.pump();
+        if (find.text('Biruk (+251911000032)').evaluate().isEmpty) {
+          break;
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Biruk (+251911000032)'), findsNothing);
+
+      // Verify 1,000-row campaign opens cleanly and renders lazily via SliverList.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            smsBridgeProvider.overrideWithValue(bridge),
+            smsPermissionServiceProvider.overrideWithValue(
+              SmsPermissionService(_WidgetPermGateway()),
+            ),
+            queueClockProvider.overrideWithValue(_WidgetClock()),
+          ],
+          child: MaterialApp(
+            home: CampaignReportScreen(campaignId: largeCampaignId),
+          ),
+        ),
+      );
+      await _pumpUntilLoaded(tester, find.text('All (1000)'));
+      expect(find.text('Tot 1000 · OK 0 · Fail 0'), findsOneWidget);
+      expect(
+        find.byType(ListTile).evaluate().length,
+        lessThan(30),
+        reason: '1,000 rows must build lazily rather than eagerly',
+      );
     },
   );
 }
