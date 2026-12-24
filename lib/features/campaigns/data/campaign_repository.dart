@@ -5,6 +5,59 @@ import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
 import 'package:bulk_sms/features/contacts/models/contact.dart';
 
+/// Recipient selection mode when resending a completed or cancelled campaign.
+enum CampaignResendScope {
+  /// Include every active recipient from the original campaign.
+  allRecipients,
+
+  /// Include only active recipients who had at least one `failed` or `cancelled` log.
+  unsuccessfulOrCancelled,
+}
+
+/// Active & excluded-archived recipient counts for both [CampaignResendScope] options.
+class CampaignResendSummary {
+  /// Creates a [CampaignResendSummary].
+  const CampaignResendSummary({
+    required this.sourceCampaign,
+    required this.messageBodies,
+    required this.allActiveContactIds,
+    required this.allExcludedArchivedCount,
+    required this.unsuccessfulActiveContactIds,
+    required this.unsuccessfulExcludedArchivedCount,
+  });
+
+  /// Original finished campaign (unchanged).
+  final Campaign sourceCampaign;
+
+  /// Ordered original message templates.
+  final List<String> messageBodies;
+
+  /// Unique non-archived contact IDs for [CampaignResendScope.allRecipients].
+  final Set<int> allActiveContactIds;
+
+  /// Unique archived contacts excluded under [CampaignResendScope.allRecipients].
+  final int allExcludedArchivedCount;
+
+  /// Unique non-archived contact IDs for [CampaignResendScope.unsuccessfulOrCancelled].
+  final Set<int> unsuccessfulActiveContactIds;
+
+  /// Unique archived contacts excluded under [CampaignResendScope.unsuccessfulOrCancelled].
+  final int unsuccessfulExcludedArchivedCount;
+
+  /// Active contact IDs for [scope].
+  Set<int> activeIdsFor(CampaignResendScope scope) => switch (scope) {
+    CampaignResendScope.allRecipients => allActiveContactIds,
+    CampaignResendScope.unsuccessfulOrCancelled => unsuccessfulActiveContactIds,
+  };
+
+  /// Number of excluded archived contacts for [scope].
+  int excludedArchivedFor(CampaignResendScope scope) => switch (scope) {
+    CampaignResendScope.allRecipients => allExcludedArchivedCount,
+    CampaignResendScope.unsuccessfulOrCancelled =>
+      unsuccessfulExcludedArchivedCount,
+  };
+}
+
 /// Paired [Campaign] and its ordered [CampaignMessage] list.
 class CampaignWithMessages {
   /// Creates a [CampaignWithMessages].
@@ -358,6 +411,84 @@ class CampaignRepository {
             ),
           )
           .toList(growable: false);
+    });
+  }
+
+  /// Queries resend recipient sets and excluded archived counts for a
+  /// `completed` or `cancelled` campaign without modifying the original data.
+  Future<CampaignResendSummary> getResendSummary(int campaignId) {
+    return guardDbCall('build campaign resend summary', () async {
+      final campaign = await findById(campaignId);
+      if (campaign == null) {
+        throw AppValidationException('Campaign $campaignId was not found.');
+      }
+      if (campaign.status != CampaignStatus.completed &&
+          campaign.status != CampaignStatus.cancelled) {
+        throw const AppValidationException(
+          'Only completed or cancelled campaigns can be resent.',
+        );
+      }
+
+      final messages = await getMessages(campaignId);
+      final db = await _appDatabase.database;
+
+      final allRows = await db.rawQuery(
+        '''
+        SELECT sl.contact_id, c.deleted_at
+        FROM send_logs sl
+        INNER JOIN contacts c ON c.id = sl.contact_id
+        WHERE sl.campaign_id = ?
+        GROUP BY sl.contact_id, c.deleted_at
+        ORDER BY MIN(sl.id) ASC
+        ''',
+        [campaignId],
+      );
+
+      final allActiveIds = <int>{};
+      var allExcluded = 0;
+      for (final row in allRows) {
+        final contactId = row['contact_id']! as int;
+        if (row['deleted_at'] == null) {
+          allActiveIds.add(contactId);
+        } else {
+          allExcluded++;
+        }
+      }
+
+      final unsuccessfulRows = await db.rawQuery(
+        '''
+        SELECT sl.contact_id, c.deleted_at
+        FROM send_logs sl
+        INNER JOIN contacts c ON c.id = sl.contact_id
+        WHERE sl.campaign_id = ?
+          AND sl.status IN ('${SendLogStatus.failed.dbValue}', '${SendLogStatus.cancelled.dbValue}')
+        GROUP BY sl.contact_id, c.deleted_at
+        ORDER BY MIN(sl.id) ASC
+        ''',
+        [campaignId],
+      );
+
+      final unsuccessfulActiveIds = <int>{};
+      var unsuccessfulExcluded = 0;
+      for (final row in unsuccessfulRows) {
+        final contactId = row['contact_id']! as int;
+        if (row['deleted_at'] == null) {
+          unsuccessfulActiveIds.add(contactId);
+        } else {
+          unsuccessfulExcluded++;
+        }
+      }
+
+      return CampaignResendSummary(
+        sourceCampaign: campaign,
+        messageBodies: messages.map((m) => m.body).toList(growable: false),
+        allActiveContactIds: Set<int>.unmodifiable(allActiveIds),
+        allExcludedArchivedCount: allExcluded,
+        unsuccessfulActiveContactIds: Set<int>.unmodifiable(
+          unsuccessfulActiveIds,
+        ),
+        unsuccessfulExcludedArchivedCount: unsuccessfulExcluded,
+      );
     });
   }
 }

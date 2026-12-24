@@ -397,4 +397,64 @@ void main() {
       await container.read(queueEngineProvider).pause();
     },
   );
+
+  test(
+    'prefills editable title, messages, SIM mode, delay, and recipients for resend',
+    () async {
+      final contactRepo = ContactRepository(db);
+      final c1 = await contactRepo.insert(
+        const Contact(
+          name: 'Abebe',
+          phoneNumber: '+251911223344',
+          createdAt: 100,
+        ),
+      );
+      final c2 = await contactRepo.insert(
+        const Contact(
+          name: 'Hana',
+          phoneNumber: '+251922334455',
+          createdAt: 101,
+        ),
+      );
+
+      final container = createContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(composeCampaignControllerProvider.notifier);
+
+      await ctrl.initialize(
+        {c1.id!, c2.id!},
+        prefill: const ComposePrefill(
+          title: 'Original Promo',
+          messageBodies: ['Hello {name}', 'Follow-up'],
+          simMode: SimMode.alternate,
+          delaySeconds: 7,
+          excludedArchivedCount: 2,
+        ),
+      );
+
+      var state = container.read(composeCampaignControllerProvider);
+      expect(state.title, 'Original Promo');
+      expect(state.messages.map((m) => m.body).toList(), [
+        'Hello {name}',
+        'Follow-up',
+      ]);
+      expect(state.simMode, SimMode.alternate);
+      expect(state.delaySeconds, 7);
+      expect(state.excludedArchivedCount, 2);
+      expect(state.isResend, isTrue);
+      expect(state.contacts.map((c) => c.id).toSet(), {c1.id, c2.id});
+
+      // All prefilled fields remain editable.
+      ctrl.setTitle('Original Promo Round 2');
+      ctrl.updateMessageBody(1, 'Edited follow-up');
+      ctrl.setDelaySeconds(4);
+      ctrl.setRecipients([c1]);
+
+      state = container.read(composeCampaignControllerProvider);
+      expect(state.title, 'Original Promo Round 2');
+      expect(state.messages[1].body, 'Edited follow-up');
+      expect(state.delaySeconds, 4);
+      expect(state.recipientCount, 1);
+    },
+  );
 }

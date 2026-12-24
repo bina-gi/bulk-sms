@@ -5,6 +5,7 @@ import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
+import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
@@ -458,6 +459,25 @@ class CampaignReportController extends Notifier<CampaignReportState> {
       if (ref.mounted) {
         state = state.copyWith(isBusy: false);
       }
+    }
+  }
+
+  /// Loads active/archived recipient counts for resending this finished
+  /// campaign (`SPEC`/`feat(campaigns): add resend`).
+  Future<CampaignResendSummary?> prepareResendSummary() async {
+    final campaignId = state.campaignId;
+    if (campaignId == null) {
+      return null;
+    }
+    try {
+      return await ref
+          .read(campaignRepositoryProvider)
+          .getResendSummary(campaignId);
+    } catch (error) {
+      if (ref.mounted) {
+        state = state.copyWith(errorMessage: AppException.from(error).message);
+      }
+      return null;
     }
   }
 
