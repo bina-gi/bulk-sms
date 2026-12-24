@@ -243,5 +243,54 @@ void main() {
         expect(countBox.height, lessThan(36));
       },
     );
+
+    testWidgets(
+      'shows Cancel button only for running or paused campaigns without narrow overflow',
+      (tester) async {
+        for (final status in CampaignStatus.values) {
+          var cancelTapped = 0;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.light,
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(320, 640),
+                  textScaler: TextScaler.linear(1.3),
+                ),
+                child: Scaffold(
+                  body: SizedBox(
+                    width: 320,
+                    child: CampaignCard(
+                      item: _sampleItem(
+                        status: status,
+                        title: 'Long Running Campaign Title',
+                      ),
+                      onTap: () {},
+                      onExport: (_) {},
+                      onCancel: () => cancelTapped++,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          final expectCancelVisible =
+              status == CampaignStatus.running ||
+              status == CampaignStatus.paused;
+          expect(
+            find.widgetWithText(TextButton, 'Cancel'),
+            expectCancelVisible ? findsOneWidget : findsNothing,
+            reason: 'Unexpected Cancel visibility for $status',
+          );
+          if (expectCancelVisible) {
+            await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+            expect(cancelTapped, 1);
+          }
+        }
+      },
+    );
   });
 }

@@ -41,11 +41,12 @@ class _DelayWaiter {
   final Completer<void> completer;
 }
 
-class _FakeClock implements QueueClock {
+class _FakeClock implements CancellableDelayClock {
   _FakeClock(this._now);
 
   DateTime _now;
   final List<_ScheduledTimer> _timers = [];
+  final List<_ScheduledTimer> delayTimers = [];
   final List<_DelayWaiter> _delays = [];
   final List<Duration> recordedDelays = [];
 
@@ -64,6 +65,12 @@ class _FakeClock implements QueueClock {
         timer.onFire();
       }
     }
+    for (final timer in List.of(delayTimers)) {
+      if (!timer.cancelled && !timer.fired && !timer.fireAt.isAfter(_now)) {
+        timer.fired = true;
+        timer.onFire();
+      }
+    }
     for (final waiter in List.of(_delays)) {
       if (!waiter.completer.isCompleted && !waiter.completeAt.isAfter(_now)) {
         waiter.completer.complete();
@@ -77,6 +84,14 @@ class _FakeClock implements QueueClock {
   QueueTimer startTimer(Duration duration, void Function() onFire) {
     final timer = _ScheduledTimer(_now.add(duration), onFire);
     _timers.add(timer);
+    return timer;
+  }
+
+  @override
+  QueueTimer startDelayTimer(Duration duration, void Function() onComplete) {
+    recordedDelays.add(duration);
+    final timer = _ScheduledTimer(_now.add(duration), onComplete);
+    delayTimers.add(timer);
     return timer;
   }
 
@@ -881,6 +896,191 @@ void main() {
       expect(finalLogs[1].status, SendLogStatus.failed);
       expect(finalLogs[1].errorCode, SmsErrorCode.interrupted);
       expect(finalLogs[2].status, SendLogStatus.sent);
+    },
+  );
+
+  test(
+    'cancel while running stops service, keeps in-flight row open for late real callback, and survives restart',
+    () async {
+      final contacts = await seedContacts(3);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Cancel Running',
+        contacts: contacts,
+        messageBodies: const ['Hello {name}'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 3000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final campaignId = created.campaign.id!;
+
+      final firstInFlight = Completer<void>();
+      bridge.onSend = (call) async {
+        if (!firstInFlight.isCompleted) {
+          firstInFlight.complete();
+        }
+      };
+
+      await engine.startCampaign(campaignId);
+      await firstInFlight.future;
+
+      await engine.cancelCampaign(campaignId);
+
+      // Service stopped immediately; pending rows cancelled; #1 still sending; #2/#3 never sent.
+      expect(bridge.calls, hasLength(1));
+      expect(bridge.foregroundEvents.last, 'stop');
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.cancelled,
+      );
+
+      var logs = await sendLogRepo.findByCampaign(campaignId);
+      expect(logs[0].status, SendLogStatus.sending);
+      expect(logs[1].status, SendLogStatus.cancelled);
+      expect(logs[2].status, SendLogStatus.cancelled);
+
+      // Late real callbacks for #1 record its real sent/delivered result without reopening campaign.
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.single.logId,
+          attemptId: bridge.calls.single.attemptId,
+          status: SmsEventStatus.sent,
+        ),
+      );
+      await _waitUntil(() async {
+        final updated = await sendLogRepo.findById(bridge.calls.single.logId);
+        return updated?.status == SendLogStatus.sent;
+      });
+      bridge.emitEvent(
+        SmsDispatchEvent(
+          logId: bridge.calls.single.logId,
+          attemptId: bridge.calls.single.attemptId,
+          status: SmsEventStatus.delivered,
+        ),
+      );
+      await _waitUntil(() async {
+        final updated = await sendLogRepo.findById(bridge.calls.single.logId);
+        return updated?.status == SendLogStatus.delivered;
+      });
+
+      expect(bridge.calls, hasLength(1));
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.cancelled,
+      );
+
+      // Survives app restart cleanly without prompting recovery.
+      expect(await engine.recoverOnLaunch(), isEmpty);
+      logs = await sendLogRepo.findByCampaign(campaignId);
+      expect(logs[0].status, SendLogStatus.delivered);
+      expect(logs[1].status, SendLogStatus.cancelled);
+      expect(logs[2].status, SendLogStatus.cancelled);
+    },
+  );
+
+  test(
+    'cancel during delay cancels active wait timer and stops service without sending next SMS',
+    () async {
+      final contacts = await seedContacts(2);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Cancel During Delay',
+        contacts: contacts,
+        messageBodies: const ['Msg'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 5000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final campaignId = created.campaign.id!;
+
+      bridge.onSend = (call) async {
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+
+      await engine.startCampaign(campaignId);
+      await _waitUntil(() => clock.delayTimers.isNotEmpty);
+      final delayTimer = clock.delayTimers.single;
+      expect(delayTimer.isActive, isTrue);
+
+      await engine.cancelCampaign(campaignId);
+
+      expect(delayTimer.cancelled, isTrue);
+      expect(delayTimer.isActive, isFalse);
+      expect(bridge.foregroundEvents.last, 'stop');
+
+      // Advancing past delay must never trigger SMS #2.
+      await clock.advance(const Duration(seconds: 10));
+      expect(bridge.calls, hasLength(1));
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.cancelled,
+      );
+      final logs = await sendLogRepo.findByCampaign(campaignId);
+      expect(logs[0].status, SendLogStatus.sent);
+      expect(logs[1].status, SendLogStatus.cancelled);
+    },
+  );
+
+  test(
+    'cancel while paused and double-tap cancel are idempotent and preserve sent history',
+    () async {
+      final contacts = await seedContacts(3);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Cancel Paused',
+        contacts: contacts,
+        messageBodies: const ['Msg'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 3000,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final campaignId = created.campaign.id!;
+
+      bridge.onSend = (call) async {
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+
+      await engine.startCampaign(campaignId);
+      await _waitUntil(() => bridge.calls.length == 1);
+      await _waitUntil(() async {
+        final first = await sendLogRepo.findById(bridge.calls.single.logId);
+        return first?.status == SendLogStatus.sent;
+      });
+      await engine.pause();
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.paused,
+      );
+
+      // Double-tap cancel concurrently and sequentially.
+      await Future.wait([
+        engine.cancelCampaign(campaignId),
+        engine.cancelCampaign(campaignId),
+      ]);
+      await engine.cancelCampaign(campaignId);
+
+      expect(bridge.calls, hasLength(1));
+      expect(bridge.foregroundEvents.last, 'stop');
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.cancelled,
+      );
+      final logs = await sendLogRepo.findByCampaign(campaignId);
+      expect(logs[0].status, SendLogStatus.sent);
+      expect(logs[1].status, SendLogStatus.cancelled);
+      expect(logs[2].status, SendLogStatus.cancelled);
     },
   );
 }

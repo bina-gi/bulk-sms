@@ -34,6 +34,12 @@ abstract interface class QueueClock {
   Future<void> delay(Duration duration);
 }
 
+/// Optional [QueueClock] capability supporting cancellable delay timers.
+abstract interface class CancellableDelayClock implements QueueClock {
+  /// Starts a cancellable delay timer invoking [onComplete] after [duration].
+  QueueTimer startDelayTimer(Duration duration, void Function() onComplete);
+}
+
 class _DartQueueTimer implements QueueTimer {
   _DartQueueTimer(this._timer);
 
@@ -47,7 +53,7 @@ class _DartQueueTimer implements QueueTimer {
 }
 
 /// Default [QueueClock] backed by system wall time and `dart:async.Timer`.
-class SystemQueueClock implements QueueClock {
+class SystemQueueClock implements QueueClock, CancellableDelayClock {
   /// Creates a [SystemQueueClock].
   const SystemQueueClock();
 
@@ -57,6 +63,10 @@ class SystemQueueClock implements QueueClock {
   @override
   QueueTimer startTimer(Duration duration, void Function() onFire) =>
       _DartQueueTimer(Timer(duration, onFire));
+
+  @override
+  QueueTimer startDelayTimer(Duration duration, void Function() onComplete) =>
+      startTimer(duration, onComplete);
 
   @override
   Future<void> delay(Duration duration) => Future<void>.delayed(duration);
@@ -200,7 +210,9 @@ class QueueEngine {
 
   Completer<void>? _loopDone;
   Completer<void>? _delayInterrupt;
-  QueueTimer? _inFlightTimeoutTimer;
+  QueueTimer? _delayTimer;
+  final Map<int, QueueTimer> _attemptTimeoutTimers = {};
+  final Map<int, Future<void>> _inFlightCancels = {};
   Completer<void>? _inFlightSettled;
   int? _waitingAttemptId;
   bool _pauseRequested = false;
@@ -342,32 +354,65 @@ class QueueEngine {
     await activeLoop.future;
   }
 
-  /// Cancels [campaignId]: marks all remaining `pending` rows `cancelled` and
-  /// stops the campaign cleanly after any single in-flight SMS completes.
-  Future<void> cancelCampaign(int campaignId) async {
+  /// Cancels [campaignId]: marks all remaining `pending` rows `cancelled`,
+  /// stops any pending delay timer, foreground service and wake lock, and sets
+  /// the campaign `cancelled`. Any SMS already handed to Android cannot be
+  /// recalled; its eventual native result (or timeout) still updates that row.
+  Future<void> cancelCampaign(int campaignId) {
     _ensureNotDisposed();
+    final existing = _inFlightCancels[campaignId];
+    if (existing != null) {
+      return existing;
+    }
+    final future = _performCancelCampaign(campaignId).whenComplete(() {
+      _inFlightCancels.remove(campaignId);
+    });
+    _inFlightCancels[campaignId] = future;
+    return future;
+  }
+
+  Future<void> _performCancelCampaign(int campaignId) async {
+    final campaign = await _campaignRepo.findById(campaignId);
+    if (campaign == null) {
+      return;
+    }
+
+    if (campaign.status == CampaignStatus.completed ||
+        campaign.status == CampaignStatus.cancelled) {
+      if (_state.activeCampaignId == campaignId && _loopDone != null) {
+        await _loopDone!.future;
+      }
+      return;
+    }
+
     if (_state.activeCampaignId == campaignId && _loopDone != null) {
       _cancelRequested = true;
-      await _sendLogRepo.cancelRemainingPending(campaignId);
+      await _sendLogRepo.cancelCampaignAtomically(campaignId);
       _interruptDelay();
+      final inFlight = _inFlightSettled;
+      if (inFlight != null && !inFlight.isCompleted) {
+        inFlight.complete();
+      }
       await _loopDone!.future;
       return;
     }
 
-    if (await _campaignRepo.hasRunningCampaign(excludeCampaignId: campaignId)) {
-      await _sendLogRepo.cancelCampaignAtomically(campaignId);
-      return;
-    }
-
     await _sendLogRepo.cancelCampaignAtomically(campaignId);
-    final counts = await _sendLogRepo.getCampaignCounts(campaignId);
-    _emitState(
-      QueueEngineState(
-        activeCampaignId: campaignId,
-        status: CampaignStatus.cancelled,
-        counts: counts,
-      ),
-    );
+    if (_loopDone == null) {
+      try {
+        await _bridge.stopForegroundService();
+      } catch (_) {
+        // Service may already be inactive.
+      }
+      final counts = await _sendLogRepo.getCampaignCounts(campaignId);
+      _emitState(
+        QueueEngineState(
+          activeCampaignId: campaignId,
+          status: CampaignStatus.cancelled,
+          counts: counts,
+        ),
+      );
+    }
   }
 
   /// Releases stream listeners and timers.
@@ -375,7 +420,10 @@ class QueueEngine {
     _disposed = true;
     _pauseRequested = true;
     _interruptDelay();
-    _inFlightTimeoutTimer?.cancel();
+    for (final timer in _attemptTimeoutTimers.values) {
+      timer.cancel();
+    }
+    _attemptTimeoutTimers.clear();
     if (_inFlightSettled != null && !_inFlightSettled!.isCompleted) {
       _inFlightSettled!.complete();
     }
@@ -443,6 +491,9 @@ class QueueEngine {
         }
 
         final preCheck = await _runPreSendChecks(initialCampaign, nextLog);
+        if (_disposed || _cancelRequested || _pauseRequested) {
+          break;
+        }
         if (!preCheck.canProceed) {
           await _pauseWithReason(
             campaignId: campaignId,
@@ -487,10 +538,13 @@ class QueueEngine {
           subscriptionId: targetSim.subscriptionId,
           campaignTitle: initialCampaign.title,
         );
+        if (_disposed || _cancelRequested) {
+          break;
+        }
 
         previousSegments = segments;
         counts = await _sendLogRepo.getCampaignCounts(campaignId);
-        if (foregroundStarted) {
+        if (foregroundStarted && !_cancelRequested && !_disposed) {
           await _bridge.updateNotification(
             title: initialCampaign.title,
             text: _formatNotification(counts),
@@ -533,8 +587,7 @@ class QueueEngine {
         );
       }
     } finally {
-      _inFlightTimeoutTimer?.cancel();
-      _inFlightTimeoutTimer = null;
+      _interruptDelay();
       _waitingAttemptId = null;
       _inFlightSettled = null;
       _loopDone = null;
@@ -627,7 +680,7 @@ class QueueEngine {
       ),
     );
 
-    _inFlightTimeoutTimer = _clock.startTimer(sendTimeout, () {
+    _attemptTimeoutTimers[attemptId] = _clock.startTimer(sendTimeout, () {
       _onAttemptTimeout(logId: logId, attemptId: attemptId);
     });
 
@@ -640,8 +693,7 @@ class QueueEngine {
         subscriptionId: subscriptionId,
       );
     } catch (_) {
-      _inFlightTimeoutTimer?.cancel();
-      _inFlightTimeoutTimer = null;
+      _attemptTimeoutTimers.remove(attemptId)?.cancel();
       await _enqueueSerialEvent(() async {
         await _sendLogRepo.applyNativeEvent(
           logId: logId,
@@ -657,14 +709,16 @@ class QueueEngine {
     }
 
     await settled.future;
-    _inFlightTimeoutTimer?.cancel();
-    _inFlightTimeoutTimer = null;
     _waitingAttemptId = null;
     _inFlightSettled = null;
   }
 
   void _onAttemptTimeout({required int logId, required int attemptId}) {
+    _attemptTimeoutTimers.remove(attemptId);
     _enqueueSerialEvent(() async {
+      if (_disposed) {
+        return;
+      }
       await _sendLogRepo.markAttemptTimedOutIfPending(
         logId: logId,
         attemptId: attemptId,
@@ -675,6 +729,14 @@ class QueueEngine {
           !_inFlightSettled!.isCompleted) {
         _inFlightSettled!.complete();
       }
+      final activeId = _state.activeCampaignId;
+      if (activeId != null) {
+        final log = await _sendLogRepo.findById(logId);
+        if (log != null && log.campaignId == activeId) {
+          final updatedCounts = await _sendLogRepo.getCampaignCounts(activeId);
+          _emitState(_state.copyWith(counts: updatedCounts));
+        }
+      }
     });
   }
 
@@ -683,6 +745,7 @@ class QueueEngine {
       if (_disposed) {
         return;
       }
+      _attemptTimeoutTimers.remove(event.attemptId)?.cancel();
       await _sendLogRepo.applyNativeEvent(
         logId: event.logId,
         attemptId: event.attemptId,
@@ -692,16 +755,8 @@ class QueueEngine {
       );
 
       if (_waitingAttemptId == event.attemptId &&
-          event.status != SmsEventStatus.delivered &&
           _inFlightSettled != null &&
           !_inFlightSettled!.isCompleted) {
-        _inFlightTimeoutTimer?.cancel();
-        _inFlightSettled!.complete();
-      } else if (_waitingAttemptId == event.attemptId &&
-          event.status == SmsEventStatus.delivered &&
-          _inFlightSettled != null &&
-          !_inFlightSettled!.isCompleted) {
-        _inFlightTimeoutTimer?.cancel();
         _inFlightSettled!.complete();
       }
 
@@ -743,13 +798,30 @@ class QueueEngine {
   Future<void> _cancellableDelay(Duration duration) async {
     final interrupt = Completer<void>();
     _delayInterrupt = interrupt;
-    await Future.any([_clock.delay(duration), interrupt.future]);
+    final clock = _clock;
+    if (clock is CancellableDelayClock) {
+      final timer = clock.startDelayTimer(duration, () {
+        if (!interrupt.isCompleted) {
+          interrupt.complete();
+        }
+      });
+      _delayTimer = timer;
+      await interrupt.future;
+      timer.cancel();
+      if (identical(_delayTimer, timer)) {
+        _delayTimer = null;
+      }
+    } else {
+      await Future.any([clock.delay(duration), interrupt.future]);
+    }
     if (identical(_delayInterrupt, interrupt)) {
       _delayInterrupt = null;
     }
   }
 
   void _interruptDelay() {
+    _delayTimer?.cancel();
+    _delayTimer = null;
     final interrupt = _delayInterrupt;
     if (interrupt != null && !interrupt.isCompleted) {
       interrupt.complete();
