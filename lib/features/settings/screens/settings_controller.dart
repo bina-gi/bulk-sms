@@ -13,8 +13,8 @@ import 'package:bulk_sms/features/settings/data/settings_repository.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-/// Application version string matching `pubspec.yaml` (`version: 1.0.0+1`).
-final appVersionProvider = Provider<String>((ref) => '1.0.0+1');
+/// Application version string matching `pubspec.yaml` (`version: 1.1.0+2`).
+final appVersionProvider = Provider<String>((ref) => '1.1.0+2');
 
 /// Injectable [BackupSaveGateway] provider.
 final backupSaveGatewayProvider = Provider<BackupSaveGateway>(
@@ -32,7 +32,7 @@ final class SettingsState {
     this.isSending = false,
     this.isLoading = true,
     this.isBusy = false,
-    this.appVersion = '1.0.0+1',
+    this.appVersion = '1.1.0+2',
     this.errorMessage,
   });
 
