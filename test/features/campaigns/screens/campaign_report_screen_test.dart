@@ -231,6 +231,7 @@ void main() {
 
       expect(find.text('July Promo'), findsWidgets);
       expect(find.text('Paused'), findsOneWidget);
+      expect(find.text('Resend'), findsNothing);
       expect(find.textContaining('Single SIM (SIM 1 (Ethio))'), findsOneWidget);
       expect(find.textContaining('0s delay'), findsOneWidget);
       expect(find.text('Hi {name}'), findsOneWidget);
@@ -589,6 +590,182 @@ void main() {
         lessThan(30),
         reason: '1,000 rows must build lazily rather than eagerly',
       );
+    },
+  );
+
+  testWidgets(
+    'shows Resend on completed/cancelled campaigns, warns and excludes archived, prefills composer, and leaves original unchanged',
+    (tester) async {
+      late int originalCampaignId;
+      await tester.runAsync(() async {
+        final cRepo = ContactRepository(db);
+        final c1Sent = await cRepo.insert(
+          const Contact(
+            name: 'Abebe',
+            phoneNumber: '+251911000101',
+            createdAt: 1,
+          ),
+        );
+        final c2Failed = await cRepo.insert(
+          const Contact(
+            name: 'Hana',
+            phoneNumber: '+251911000102',
+            createdAt: 2,
+          ),
+        );
+        final c3ArchivedFailed = await cRepo.insert(
+          const Contact(
+            name: 'Archived',
+            phoneNumber: '+251911000103',
+            createdAt: 3,
+          ),
+        );
+        final created = await CampaignRepository(db).createCampaignWithQueue(
+          title: 'Resend Source',
+          contacts: [c1Sent, c2Failed, c3ArchivedFailed],
+          messageBodies: const ['Hello {name}'],
+          simMode: SimMode.alternate,
+          sims: bridge.sims,
+          delayMs: 6000,
+          createdAt: 100,
+        );
+        originalCampaignId = created.campaign.id!;
+        await cRepo.archive(c3ArchivedFailed.id!, deletedAtMs: 500);
+
+        final logRepo = SendLogRepository(db);
+        final logs = await logRepo.findByCampaign(originalCampaignId);
+        await logRepo.updateStatus(
+          logs[0].id!,
+          status: SendLogStatus.sent,
+          sentAt: 1000,
+        );
+        await logRepo.updateStatus(
+          logs[1].id!,
+          status: SendLogStatus.failed,
+          errorCode: SmsErrorCode.radioOff,
+          sentAt: 1100,
+        );
+        await logRepo.updateStatus(
+          logs[2].id!,
+          status: SendLogStatus.failed,
+          errorCode: SmsErrorCode.noService,
+          sentAt: 1200,
+        );
+        await CampaignRepository(
+          db,
+        ).updateStatus(originalCampaignId, CampaignStatus.completed);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            appDatabaseProvider.overrideWithValue(db),
+            smsBridgeProvider.overrideWithValue(bridge),
+            smsPermissionServiceProvider.overrideWithValue(
+              SmsPermissionService(_WidgetPermGateway()),
+            ),
+            queueClockProvider.overrideWithValue(_WidgetClock()),
+          ],
+          child: MaterialApp(
+            home: CampaignReportScreen(campaignId: originalCampaignId),
+          ),
+        ),
+      );
+      await _pumpUntilLoaded(tester, find.text('Resend'));
+
+      await tester.tap(find.text('Resend'));
+      await _pumpUntilLoaded(tester, find.text('Resend Campaign'));
+
+      expect(find.text('Resend Campaign'), findsOneWidget);
+      expect(find.text('Remaining daily allowance: 500 / 500'), findsOneWidget);
+      expect(find.text('All recipients (2)'), findsOneWidget);
+      expect(find.text('Unsuccessful or cancelled (1)'), findsOneWidget);
+      expect(find.text('1 archived contact(s) excluded.'), findsOneWidget);
+      expect(
+        find.textContaining('Recipients may receive these messages again.'),
+        findsOneWidget,
+      );
+
+      // Choose unsuccessful/cancelled subset and open Composer (must NOT start sending yet).
+      await tester.tap(find.text('Unsuccessful or cancelled (1)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open Composer'));
+      await _pumpUntilLoaded(tester, find.text('SIM 1 (Ethio)'));
+
+      expect(bridge.dispatched, isEmpty);
+      expect(find.text('1 Contacts Selected'), findsOneWidget);
+      expect(find.text('Resend Source'), findsOneWidget);
+      expect(find.text('Hello {name}'), findsOneWidget);
+      expect(
+        find.textContaining('1 archived contact(s) excluded.'),
+        findsOneWidget,
+      );
+
+      // Edit title and scroll down to verify daily allowance and start the new campaign.
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Resend Source'),
+        'Resend Source Round 2',
+      );
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+
+      final listScrollable = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final startBtn = find.text('Start Sending');
+      await tester.scrollUntilVisible(
+        startBtn,
+        200,
+        scrollable: listScrollable,
+      );
+      await tester.pump();
+      expect(find.text('Remaining today: 500 / 500'), findsOneWidget);
+      await tester.ensureVisible(startBtn);
+      await tester.pump();
+      await tester.tap(startBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Start campaign?'), findsOneWidget);
+      expect(
+        find.textContaining('recipients may receive these messages again'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Start Sending').last);
+      for (var i = 0; i < 60; i++) {
+        if (find.text('Resend Source Round 2').evaluate().isNotEmpty &&
+            find.text('Completed').evaluate().isNotEmpty) {
+          break;
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      // A new campaign exists with its own 1 log; original campaign remains unchanged (3 logs: 1 ok, 2 failed).
+      late List<Campaign> allCampaigns;
+      late List<SendLog> originalLogs;
+      late CampaignLogCounts originalCounts;
+      await tester.runAsync(() async {
+        allCampaigns = await CampaignRepository(db).getAll();
+        originalLogs = await SendLogRepository(
+          db,
+        ).findByCampaign(originalCampaignId);
+        originalCounts = await SendLogRepository(
+          db,
+        ).getCampaignCounts(originalCampaignId);
+      });
+      expect(allCampaigns, hasLength(2));
+      expect(originalLogs, hasLength(3));
+      expect(originalCounts.total, 3);
+      expect(originalCounts.successful, 1);
+      expect(originalCounts.failed, 2);
+      expect(bridge.dispatched, hasLength(1));
     },
   );
 }

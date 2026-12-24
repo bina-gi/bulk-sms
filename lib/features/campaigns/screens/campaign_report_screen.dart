@@ -3,12 +3,15 @@ import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/widgets/confirm_dialog.dart';
 import 'package:bulk_sms/core/widgets/empty_state_view.dart';
 import 'package:bulk_sms/core/widgets/loading_view.dart';
+import 'package:bulk_sms/features/campaigns/data/campaign_repository.dart';
 import 'package:bulk_sms/features/campaigns/data/send_log_repository.dart';
 import 'package:bulk_sms/features/campaigns/models/campaign.dart';
 import 'package:bulk_sms/features/campaigns/models/send_log.dart';
 import 'package:bulk_sms/features/campaigns/screens/campaign_report_controller.dart';
 import 'package:bulk_sms/features/campaigns/services/campaign_csv_exporter.dart';
 import 'package:bulk_sms/features/campaigns/widgets/status_badge.dart';
+import 'package:bulk_sms/features/composer/controllers/compose_campaign_controller.dart';
+import 'package:bulk_sms/features/composer/screens/compose_campaign_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -198,6 +201,152 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
     }
   }
 
+  Future<void> _openResendDialog(CampaignReportState state) async {
+    if (state.isBusy) {
+      return;
+    }
+    final summary = await ref
+        .read(campaignReportControllerProvider.notifier)
+        .prepareResendSummary();
+    if (!mounted || summary == null) {
+      return;
+    }
+
+    var selectedScope = CampaignResendScope.allRecipients;
+
+    final chosenScope = await showDialog<CampaignResendScope>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final colors = Theme.of(context).colorScheme;
+          final activeCount = summary.activeIdsFor(selectedScope).length;
+          final excludedCount = summary.excludedArchivedFor(selectedScope);
+          return AlertDialog(
+            title: const Text('Resend Campaign'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Remaining daily allowance: ${state.remainingDailyAllowance} / ${state.dailyLimit}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                  RadioListTile<CampaignResendScope>(
+                    contentPadding: EdgeInsets.zero,
+                    value: CampaignResendScope.allRecipients,
+                    groupValue: selectedScope,
+                    onChanged: (value) {
+                      if (value != null) {
+                        setDialogState(() => selectedScope = value);
+                      }
+                    },
+                    title: Text(
+                      'All recipients (${summary.allActiveContactIds.length})',
+                    ),
+                    subtitle: summary.allExcludedArchivedCount > 0
+                        ? Text(
+                            '${summary.allExcludedArchivedCount} archived excluded',
+                          )
+                        : null,
+                  ),
+                  RadioListTile<CampaignResendScope>(
+                    contentPadding: EdgeInsets.zero,
+                    value: CampaignResendScope.unsuccessfulOrCancelled,
+                    groupValue: selectedScope,
+                    onChanged: (value) {
+                      if (value != null) {
+                        setDialogState(() => selectedScope = value);
+                      }
+                    },
+                    title: Text(
+                      'Unsuccessful or cancelled (${summary.unsuccessfulActiveContactIds.length})',
+                    ),
+                    subtitle: summary.unsuccessfulExcludedArchivedCount > 0
+                        ? Text(
+                            '${summary.unsuccessfulExcludedArchivedCount} archived excluded',
+                          )
+                        : null,
+                  ),
+                  if (excludedCount > 0) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '$excludedCount archived contact(s) excluded.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: colors.secondaryContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      'Warning: Recipients may receive these messages again. This creates a new campaign and leaves the original unchanged.',
+                      style: TextStyle(color: colors.onSecondaryContainer),
+                    ),
+                  ),
+                  if (activeCount == 0) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'No active recipients available for this option.',
+                      style: TextStyle(color: colors.error),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Back'),
+              ),
+              FilledButton(
+                onPressed: activeCount > 0
+                    ? () => Navigator.of(dialogContext).pop(selectedScope)
+                    : null,
+                child: const Text('Open Composer'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (chosenScope == null || !mounted) {
+      return;
+    }
+
+    final source = summary.sourceCampaign;
+    final activeIds = summary.activeIdsFor(chosenScope);
+    final excluded = summary.excludedArchivedFor(chosenScope);
+    final prefill = ComposePrefill(
+      title: source.title,
+      messageBodies: summary.messageBodies,
+      simMode: source.simMode,
+      simSubscriptionId: source.simSubscriptionId,
+      delaySeconds: (source.delayMs / 1000).round().clamp(1, 30),
+      excludedArchivedCount: excluded,
+      isResend: true,
+    );
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => ComposeCampaignScreen(
+          selectedContactIds: activeIds,
+          prefill: prefill,
+        ),
+      ),
+    );
+    if (mounted) {
+      await ref.read(campaignReportControllerProvider.notifier).refresh();
+    }
+  }
+
   Future<void> _exportCsv(CampaignCsvExportScope scope) async {
     try {
       final outcome = await ref
@@ -266,6 +415,7 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
                     onPause: controller.pause,
                     onResume: controller.resume,
                     onCancel: _confirmAndCancel,
+                    onResend: () => _openResendDialog(state),
                   ),
                 ),
                 if (state.errorMessage != null)
@@ -356,6 +506,7 @@ class _DetailHeaderCard extends StatelessWidget {
     required this.onPause,
     required this.onResume,
     required this.onCancel,
+    required this.onResend,
   });
 
   final CampaignReportState state;
@@ -363,6 +514,7 @@ class _DetailHeaderCard extends StatelessWidget {
   final VoidCallback onPause;
   final VoidCallback onResume;
   final VoidCallback onCancel;
+  final VoidCallback onResend;
 
   @override
   Widget build(BuildContext context) {
@@ -377,6 +529,9 @@ class _DetailHeaderCard extends StatelessWidget {
     final isPaused = campaign.status == CampaignStatus.paused;
     final isDraft = campaign.status == CampaignStatus.draft;
     final canCancel = isRunning || isPaused;
+    final canResend =
+        campaign.status == CampaignStatus.completed ||
+        campaign.status == CampaignStatus.cancelled;
 
     final simModeLabel = campaign.simMode == SimMode.alternate
         ? 'Alternate SIMs'
@@ -484,10 +639,11 @@ class _DetailHeaderCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(state.pauseMessage!, style: TextStyle(color: colors.error)),
             ],
-            if (isRunning || isPaused || isDraft) ...[
+            if (isRunning || isPaused || isDraft || canResend) ...[
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
+                runSpacing: 8,
                 children: [
                   if (isRunning)
                     FilledButton.tonal(
@@ -503,6 +659,12 @@ class _DetailHeaderCard extends StatelessWidget {
                     TextButton(
                       onPressed: state.isBusy ? null : onCancel,
                       child: const Text('Cancel'),
+                    ),
+                  if (canResend)
+                    FilledButton.icon(
+                      onPressed: state.isBusy ? null : onResend,
+                      icon: const Icon(Icons.replay),
+                      label: const Text('Resend'),
                     ),
                 ],
               ),
