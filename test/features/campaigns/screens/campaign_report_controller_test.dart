@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -276,12 +277,12 @@ void main() {
       );
       expect(bridge.sentCalls, [(logId: logs[1].id!, subscriptionId: 2)]);
 
-      // Seed attempts up to 100 today -> retrying c3 (even confirmed) must pause at daily limit without sending.
+      // Seed attempts up to kDailySmsLimit (500) today -> retrying c3 (even confirmed) must pause at daily limit without sending.
       final attemptRepo = SendAttemptRepository(db);
       final currentToday = await container
           .read(queueEngineProvider)
           .getAttemptsTodayCount();
-      for (var i = currentToday; i < 100; i++) {
+      for (var i = currentToday; i < kDailySmsLimit; i++) {
         await attemptRepo.insert(
           SendAttempt(
             logId: logs[0].id!,
@@ -307,7 +308,7 @@ void main() {
       state = container.read(campaignReportControllerProvider);
       expect(state.campaign?.status, CampaignStatus.paused);
       expect(state.pauseReason, QueuePauseReason.dailyLimitReached);
-      // Still only the 1 earlier retry sent; c3 did not send at daily cap 100.
+      // Still only the 1 earlier retry sent; c3 did not send at daily cap 500.
       expect(bridge.sentCalls, hasLength(1));
 
       await container.read(queueEngineProvider).pause();

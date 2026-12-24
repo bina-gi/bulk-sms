@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -289,7 +290,7 @@ void main() {
       final dummyLog = (await SendLogRepository(
         db,
       ).findByCampaign(dummyCamp.campaign.id!)).first;
-      for (var i = 0; i < 97; i++) {
+      for (var i = 0; i < kDailySmsLimit - 3; i++) {
         await SendAttemptRepository(db).insert(
           SendAttempt(
             logId: dummyLog.id!,
@@ -319,6 +320,7 @@ void main() {
       // 2 contacts * 2 messages = 4 queued messages > 3 remaining today.
       expect(state.totalQueuedMessages, 4);
       expect(state.totalEstimatedSegments, 4);
+      expect(state.dailyLimit, 500);
       expect(state.remainingDailyAllowance, 3);
       expect(state.exceedsDailyAllowance, isTrue);
 

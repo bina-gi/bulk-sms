@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/app_database.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -631,7 +632,7 @@ void main() {
   );
 
   test(
-    'enforces 100 attempts per local day (retries included) and resets at local midnight',
+    'enforces 500 attempts per local day (retries included) across 499/500/501 boundaries and resets at local midnight',
     () async {
       final seedLogContact = await seedContacts(1);
       final dummyCampaign = await campaignRepo.createCampaignWithQueue(
@@ -647,7 +648,8 @@ void main() {
         dummyCampaign.campaign.id!,
       )).first;
 
-      // Mark dummy log failed so it never runs again, and record 99 failed/retried attempts today.
+      // Record 498 attempts today (including failed retries) so the next 2 sends are 499 and 500,
+      // and the 3rd queued message hits the 501 boundary and pauses.
       await sendLogRepo.updateStatus(
         dummyLog.id!,
         status: SendLogStatus.failed,
@@ -656,7 +658,7 @@ void main() {
       );
       final todayAt10 = DateTime(2026, 6, 1, 10, 0);
       clock.setNow(todayAt10);
-      for (var i = 0; i < 99; i++) {
+      for (var i = 0; i < 498; i++) {
         await sendAttemptRepo.insert(
           SendAttempt(
             logId: dummyLog.id!,
@@ -667,14 +669,17 @@ void main() {
             finishedAt: todayAt10
                 .add(Duration(seconds: i))
                 .millisecondsSinceEpoch,
-            result: SendAttemptResult.failed,
-            errorCode: SmsErrorCode.noService,
+            result: i.isEven
+                ? SendAttemptResult.sent
+                : SendAttemptResult.failed,
+            errorCode: i.isEven ? null : SmsErrorCode.noService,
           ),
         );
       }
+      expect(await engine.getAttemptsTodayCount(), 498);
 
-      // Queue 2 more contacts -> #1 (100th today) sends; #2 (101st) pauses at daily limit.
-      final targetContacts = await seedContacts(2, startIndex: 1);
+      // Queue 3 more contacts -> #1 (499th) and #2 (500th) send; #3 (501st) pauses at daily limit.
+      final targetContacts = await seedContacts(3, startIndex: 1);
       final campaign = await campaignRepo.createCampaignWithQueue(
         title: 'Daily Cap Campaign',
         contacts: targetContacts,
@@ -697,7 +702,14 @@ void main() {
 
       await engine.startCampaign(campaign.campaign.id!);
       await _waitUntil(() => bridge.calls.length == 1);
+      expect(await engine.getAttemptsTodayCount(), 499);
+
       await _waitUntil(() => clock.recordedDelays.isNotEmpty);
+      await clock.advance(const Duration(milliseconds: 2500));
+      await _waitUntil(() => bridge.calls.length == 2);
+      expect(await engine.getAttemptsTodayCount(), kDailySmsLimit);
+
+      await _waitUntil(() => clock.recordedDelays.length == 2);
       await clock.advance(const Duration(milliseconds: 2500));
       await _waitUntil(
         () =>
@@ -705,32 +717,94 @@ void main() {
             engine.state.pauseReason == QueuePauseReason.dailyLimitReached,
       );
 
-      expect(bridge.calls, hasLength(1));
-      expect(await engine.getAttemptsTodayCount(), 100);
+      expect(bridge.calls, hasLength(2));
+      expect(await engine.getAttemptsTodayCount(), 500);
       expect(
         engine.state.pauseMessage,
-        contains('Daily limit of 100 SMS attempts'),
+        contains('Daily limit of 500 SMS attempts'),
       );
 
       final beforeMidnightLogs = await sendLogRepo.findByCampaign(
         campaign.campaign.id!,
       );
       expect(beforeMidnightLogs[0].status, SendLogStatus.sent);
-      expect(beforeMidnightLogs[1].status, SendLogStatus.pending);
+      expect(beforeMidnightLogs[1].status, SendLogStatus.sent);
+      expect(beforeMidnightLogs[2].status, SendLogStatus.pending);
 
-      // Advance across local midnight -> daily count resets to 0 and remaining row dispatches.
+      // Advance across local midnight -> daily count resets to 0 and remaining row (#3) dispatches.
       clock.setNow(DateTime(2026, 6, 2, 0, 1));
       expect(await engine.getAttemptsTodayCount(), 0);
 
       await engine.resumeCampaign(campaign.campaign.id!);
       await _waitUntil(() => engine.state.status == CampaignStatus.completed);
 
-      expect(bridge.calls, hasLength(2));
+      expect(bridge.calls, hasLength(3));
       final afterMidnightLogs = await sendLogRepo.findByCampaign(
         campaign.campaign.id!,
       );
       expect(afterMidnightLogs[0].status, SendLogStatus.sent);
       expect(afterMidnightLogs[1].status, SendLogStatus.sent);
+      expect(afterMidnightLogs[2].status, SendLogStatus.sent);
+    },
+  );
+
+  test(
+    'campaigns paused at an older limit stay paused until explicit resume',
+    () async {
+      final contacts = await seedContacts(2);
+      final created = await campaignRepo.createCampaignWithQueue(
+        title: 'Previously Paused at Old Cap',
+        contacts: contacts,
+        messageBodies: const ['Hello'],
+        simMode: SimMode.single,
+        sims: [bridge.sims.first],
+        delayMs: 0,
+        createdAt: clock.now().millisecondsSinceEpoch,
+      );
+      final campaignId = created.campaign.id!;
+      final logs = await sendLogRepo.findByCampaign(campaignId);
+
+      await sendLogRepo.updateStatus(
+        logs[0].id!,
+        status: SendLogStatus.sent,
+        sentAt: clock.now().millisecondsSinceEpoch,
+      );
+      for (var i = 0; i < 100; i++) {
+        await sendAttemptRepo.insert(
+          SendAttempt(
+            logId: logs[0].id!,
+            dispatchedAt: clock.now().millisecondsSinceEpoch + i,
+            subscriptionId: 1,
+            finishedAt: clock.now().millisecondsSinceEpoch + i,
+            result: SendAttemptResult.sent,
+          ),
+        );
+      }
+      await campaignRepo.updateStatus(campaignId, CampaignStatus.paused);
+
+      // Launch recovery must not auto-start already paused campaigns.
+      final recovered = await engine.recoverOnLaunch();
+      expect(recovered, isEmpty);
+      expect(
+        (await campaignRepo.findById(campaignId))?.status,
+        CampaignStatus.paused,
+      );
+      expect(bridge.calls, isEmpty);
+
+      // Explicit Resume sends remaining pending message under the new 500 cap.
+      bridge.onSend = (call) async {
+        bridge.emitEvent(
+          SmsDispatchEvent(
+            logId: call.logId,
+            attemptId: call.attemptId,
+            status: SmsEventStatus.sent,
+          ),
+        );
+      };
+      await engine.resumeCampaign(campaignId);
+      await _waitUntil(() => engine.state.status == CampaignStatus.completed);
+      expect(bridge.calls, hasLength(1));
+      expect(bridge.calls.single.logId, logs[1].id!);
     },
   );
 
