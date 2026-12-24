@@ -110,3 +110,19 @@ Then build split and universal APKs:
 fvm flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
 fvm flutter build apk --release --target-platform android-arm,android-arm64
 ```
+
+---
+
+## 7. Replacing and Regenerating App Launcher Icons
+
+1. Replace `assets/icon/logo.png` with a **square PNG image (`>= 512x512`)**.
+2. Adjust `flutter_launcher_icons` settings in `pubspec.yaml` if needed (Android-only, `min_sdk_android: 23`, `adaptive_icon_background: "#FFFFFF"`, and `adaptive_icon_foreground_inset: 23` to keep the logo inside the Android 8+ adaptive safe zone across circle/squircle masks).
+3. Regenerate the legacy (`mipmap-*`) and adaptive (`mipmap-anydpi-v26` + `drawable-*`) icon resources:
+
+```bash
+fvm flutter pub get
+fvm dart run flutter_launcher_icons
+```
+
+4. Keep `android/app/src/main/res/drawable/ic_stat_sms.xml` as the monochrome white-on-transparent foreground notification small icon (do **not** switch `SmsForegroundService` back to `@mipmap/ic_launcher`).
+5. Commit `assets/icon/logo.png`, `pubspec.yaml`, `pubspec.lock`, and all generated files under `android/app/src/main/res/` so CI builds without an extra generation step.
