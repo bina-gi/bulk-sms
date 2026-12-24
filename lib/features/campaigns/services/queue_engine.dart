@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
 import 'package:bulk_sms/core/utils/sms_segment_counter.dart';
@@ -66,7 +67,7 @@ enum QueuePauseReason {
   /// User tapped Pause.
   userPaused,
 
-  /// Local calendar daily limit (`100` attempts) was reached.
+  /// Local calendar daily limit ([kDailySmsLimit] attempts) was reached.
   dailyLimitReached,
 
   /// `SEND_SMS` or `READ_PHONE_STATE` permission was revoked.
@@ -166,7 +167,7 @@ class QueueEngine {
     QueueClock? clock,
     this.sendTimeout = const Duration(seconds: 30),
     this.minMsPerSegment = 2500,
-    this.dailySendLimit = 100,
+    this.dailySendLimit = kDailySmsLimit,
   }) : _campaignRepo = campaignRepository,
        _sendLogRepo = sendLogRepository,
        _sendAttemptRepo = sendAttemptRepository,

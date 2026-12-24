@@ -257,6 +257,7 @@ void main() {
       var state = container.read(settingsControllerProvider);
       expect(state.defaultDelaySeconds, 3);
       expect(state.usedToday, 1);
+      expect(state.dailyLimit, 500);
 
       // Persist custom delay -> Composer picks it up.
       await ctrl.updateDefaultDelay(12);

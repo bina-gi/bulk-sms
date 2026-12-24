@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -27,7 +28,7 @@ final class SettingsState {
     this.defaultDelaySeconds = 3,
     this.permissionStatus,
     this.usedToday = 0,
-    this.dailyLimit = 100,
+    this.dailyLimit = kDailySmsLimit,
     this.isSending = false,
     this.isLoading = true,
     this.isBusy = false,
@@ -44,7 +45,7 @@ final class SettingsState {
   /// Number of `send_attempts` dispatched in the current local calendar day.
   final int usedToday;
 
-  /// Daily send cap (`100`).
+  /// Daily send cap ([kDailySmsLimit]).
   final int dailyLimit;
 
   /// True when a campaign is actively sending (disables Clear Data & Backup).

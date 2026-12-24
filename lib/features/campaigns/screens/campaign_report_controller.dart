@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -46,8 +47,8 @@ final class CampaignReportState {
     this.pendingLogs = const [],
     this.selectedFailedIds = const {},
     this.availableSims = const [],
-    this.remainingDailyAllowance = 100,
-    this.dailyLimit = 100,
+    this.remainingDailyAllowance = kDailySmsLimit,
+    this.dailyLimit = kDailySmsLimit,
     this.pauseReason,
     this.pauseMessage,
     this.isLoading = true,
@@ -82,7 +83,7 @@ final class CampaignReportState {
   /// Remaining send attempts today (`dailyLimit - attemptsToday`).
   final int remainingDailyAllowance;
 
-  /// Daily send cap (`100`).
+  /// Daily send cap ([kDailySmsLimit]).
   final int dailyLimit;
 
   /// Pause reason from `QueueEngine`, if applicable.

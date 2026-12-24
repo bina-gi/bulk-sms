@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:bulk_sms/core/constants/app_limits.dart';
 import 'package:bulk_sms/core/database/database_providers.dart';
 import 'package:bulk_sms/core/errors/app_exception.dart';
 import 'package:bulk_sms/core/native/sms_bridge.dart';
@@ -84,8 +85,8 @@ final class ComposeCampaignState {
     this.simMode = SimMode.single,
     this.selectedSubscriptionId,
     this.delaySeconds = 3,
-    this.remainingDailyAllowance = 100,
-    this.dailyLimit = 100,
+    this.remainingDailyAllowance = kDailySmsLimit,
+    this.dailyLimit = kDailySmsLimit,
     this.isLoading = true,
     this.isSubmitting = false,
     this.permissionStatus,
@@ -116,7 +117,7 @@ final class ComposeCampaignState {
   /// Remaining SMS attempts available in the current local calendar day.
   final int remainingDailyAllowance;
 
-  /// Configured daily send cap (`100`).
+  /// Configured daily send cap ([kDailySmsLimit]).
   final int dailyLimit;
 
   /// Whether initial contacts/SIM/quota loading is in progress.
