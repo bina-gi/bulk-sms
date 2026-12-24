@@ -283,7 +283,7 @@ class SmsForegroundService : Service() {
         builder
             .setContentTitle(spec.title)
             .setContentText(spec.text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sms)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)

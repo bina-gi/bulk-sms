@@ -172,7 +172,7 @@ void main() {
       smsBridgeProvider.overrideWithValue(bridge),
       queueClockProvider.overrideWithValue(_WidgetClock()),
       backupSaveGatewayProvider.overrideWithValue(_WidgetBackupGateway()),
-      appVersionProvider.overrideWithValue('1.0.0+1'),
+      appVersionProvider.overrideWithValue('1.1.0+2'),
     ],
     child: const MaterialApp(home: SettingsScreen()),
   );
@@ -217,7 +217,12 @@ void main() {
 
       await tester.drag(find.byType(ListView), const Offset(0, -450));
       await tester.pumpAndSettle();
-      expect(find.text('1.0.0+1'), findsOneWidget);
+      expect(find.text('1.1.0+2'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Made by Biniyam'));
+      await tester.pumpAndSettle();
+      expect(find.text('Made by Biniyam'), findsOneWidget);
+      expect(find.text('https://github.com/bina-gi'), findsOneWidget);
 
       // Clear All Data opens typed confirmation dialog requiring 'DELETE'.
       final clearBtn = find.text('Clear All Data');
