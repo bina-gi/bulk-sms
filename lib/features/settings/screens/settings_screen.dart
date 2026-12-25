@@ -180,15 +180,15 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                   const SizedBox(height: 8),
                   _PermissionRow(
-                    label: 'Send SMS (SEND_SMS)',
+                    label: 'Send SMS',
                     granted: perms?.sendSmsGranted,
                   ),
                   _PermissionRow(
-                    label: 'Read SIM State (READ_PHONE_STATE)',
+                    label: 'Read SIM State',
                     granted: perms?.phoneStateGranted,
                   ),
                   _PermissionRow(
-                    label: 'Notifications (POST_NOTIFICATIONS)',
+                    label: 'Notifications',
                     granted: perms?.notificationGranted,
                   ),
                   const SizedBox(height: 10),

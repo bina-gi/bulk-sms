@@ -254,7 +254,7 @@ class _ColumnDropdown extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return DropdownButtonFormField<int?>(
-      value: value,
+      initialValue: value,
       decoration: InputDecoration(labelText: label),
       items: [
         if (includeNoneOption)

@@ -115,7 +115,7 @@ class _CampaignReportScreenState extends ConsumerState<CampaignReportScreen> {
                   if (state.availableSims.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     DropdownButtonFormField<int?>(
-                      value: chosenSim?.subscriptionId,
+                      initialValue: chosenSim?.subscriptionId,
                       decoration: const InputDecoration(
                         labelText: 'SIM Card for Retry',
                         border: OutlineInputBorder(),
